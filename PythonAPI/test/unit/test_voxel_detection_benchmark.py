@@ -24,14 +24,16 @@ SPEC.loader.exec_module(benchmark)
 
 class TestVoxelDetectionBenchmark(unittest.TestCase):
     def run_benchmark(self, arguments=(), payload=None, frame_offset=0,
-                      error=None, argument_error=False, ground=-0.5):
-        # The blueprint exposes only current sensor attributes.
+                      error=None, argument_error=False, ground=-0.5, tail=b'', pad=True):
+        # The blueprint exposes only current sensor attributes. Payloads are
+        # the given label prefix, padded with empty voxels to the grid size
+        # unless pad is false, followed by the instance tail.
         attributes = {'front_limit': 50.0, 'back_limit': -50.0, 'left_limit': -50.0,
                       'right_limit': 50.0, 'voxel_size': 0.5, 'lower_limit': -5.0,
                       'upper_limit': 10.0, 'tile_x': 32, 'tile_y': 32, 'tile_z': 128,
                       'draw_debug': False,
                       'show_calculation_time': False, 'use_complex_collision': True,
-                      'ignore_self': False}
+                      'ignore_self': False, 'instance_ids': False}
         blueprint = mock.Mock()
 
         def set_attribute(name, value):
@@ -66,12 +68,22 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
             sensors.append(sensor)
             return sensor
 
+        def label_count():
+            count = 1
+            for low, high in (('back_limit', 'front_limit'), ('left_limit', 'right_limit'),
+                              ('lower_limit', 'upper_limit')):
+                count *= benchmark.grid_size(attributes[low], attributes[high],
+                                             attributes['voxel_size'])
+            return count
+
         def tick(_timeout):
             frame = world.tick.call_count
             for sensor in sensors:
                 sensor.emitted_frames.append(frame)
                 raw_data = payload if payload is not None else (
                     b'\x02\x03\x04' if frame == 1 else b'\x00\x01\x00')
+                if raw_data and pad:
+                    raw_data = raw_data + bytes(label_count() - len(raw_data)) + tail
                 sensor.listen.call_args.args[0](SimpleNamespace(
                     frame=frame + frame_offset, raw_data=raw_data))
             return frame
@@ -113,8 +125,10 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
         self.assertEqual(sensors[0].emitted_frames, [1, 2, 3])
         self.assertEqual(result['frames'], 2)
         self.assertEqual(result['warmup'], 1)
-        self.assertEqual(result['voxel_count'], 3)
+        self.assertEqual(result['grid_size'], [200, 200, 30])
+        self.assertEqual(result['voxel_count'], 1200000)
         self.assertEqual(result['occupied_voxels'], 1.0)
+        self.assertIsNone(result['instance_voxels'])
         self.assertEqual(result['tiles'], [32, 32, 128])
         self.assertIs(result['attributes']['use_complex_collision'], True)
         self.assertIn('Capture latency:', output)
@@ -146,7 +160,10 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
             benchmark.receive_frame(queue, 4, 0)
 
     def test_invalid_grid_is_rejected_before_changing_world_settings(self):
-        for attribute in ('voxel_size=0', 'tile_z=0'):
+        # 1.00000001 m passes the ordering check but is 1 m as a float32, as on
+        # the server, which gives that axis no voxels.
+        for attribute in ('voxel_size=0', 'voxel_size=-0.2', 'tile_z=0', 'front_limit=-60',
+                          'front_limit=-49.99999999'):
             with self.subTest(attribute=attribute):
                 self.run_benchmark(['--attribute', attribute], argument_error=True)
 
@@ -192,11 +209,98 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
         second = bytearray(first)
         second[5] = 7
         second[(2 << 20) + 1] = 9
-        mismatches, examples = benchmark.diff_payloads(first, bytes(second))
+        mismatches, examples, instance_mismatches, _, _ = benchmark.diff_payloads(
+            first, bytes(second), 3 << 20)
         self.assertEqual(mismatches, 2)
         self.assertEqual(examples, [(5, 0, 7), ((2 << 20) + 1, 0, 9)])
-        with self.assertRaisesRegex(RuntimeError, 'sizes differ'):
-            benchmark.diff_payloads(b'\x00', b'\x00\x00')
+        self.assertEqual(instance_mismatches, 0)
+        with self.assertRaisesRegex(RuntimeError, 'does not hold 2 labels'):
+            benchmark.diff_payloads(b'\x00', b'\x00\x00', 2)
+
+    def test_diff_payloads_compares_instances_by_voxel_index(self):
+        labels = bytes([0, 14, 14, 0])
+
+        def pairs(*items):
+            return b''.join(benchmark.INSTANCE_PAIR.pack(*item) for item in items)
+
+        # The same pairs in another order are equal.
+        first = labels + pairs((1, 100), (2, 200))
+        mismatches, _, instance_mismatches, _, renumbered = benchmark.diff_payloads(
+            first, labels + pairs((2, 200), (1, 100)), 4)
+        self.assertEqual((mismatches, instance_mismatches, renumbered), (0, 0, False))
+        # IDs renumbered one to one, as between server sessions, match.
+        _, _, instance_mismatches, _, renumbered = benchmark.diff_payloads(
+            first, labels + pairs((1, 7), (2, 5)), 4)
+        self.assertEqual((instance_mismatches, renumbered), (0, True))
+        # A missing pair differs, and so does a renumbered voxel whose
+        # instance no longer matches its first instance's.
+        mismatches, _, instance_mismatches, examples, _ = benchmark.diff_payloads(
+            first, labels + pairs((2, 201)), 4)
+        self.assertEqual((mismatches, instance_mismatches), (0, 1))
+        self.assertEqual(examples, [(1, 100, None)])
+        two = bytes([14, 14, 14, 14])
+        _, _, instance_mismatches, examples, _ = benchmark.diff_payloads(
+            two + pairs((0, 1), (1, 1), (2, 1), (3, 2)), two + pairs((0, 5), (1, 5), (2, 6), (3, 6)), 4)
+        # 1 -> 5 holds for two voxels, so voxel 2 differs; 2 -> 6 holds.
+        self.assertEqual(instance_mismatches, 1)
+        self.assertEqual(examples, [(2, 1, 6)])
+        # Two first instances cannot share one second instance.
+        _, _, instance_mismatches, _, _ = benchmark.diff_payloads(
+            two + pairs((0, 1), (1, 1), (2, 2)), two + pairs((0, 5), (1, 5), (2, 5)), 4)
+        self.assertEqual(instance_mismatches, 1)
+        with self.assertRaisesRegex(RuntimeError, 'two instance pairs'):
+            benchmark.diff_payloads(first, labels + pairs((1, 100), (1, 100)), 4)
+        with self.assertRaisesRegex(RuntimeError, 'whole instance pairs'):
+            benchmark.diff_payloads(first, labels + b'\x00', 4)
+        with self.assertRaisesRegex(RuntimeError, 'past the 4 labels'):
+            benchmark.diff_payloads(first, labels + pairs((4, 100)), 4)
+        # Within one session IDs must be equal, so a renumbering differs.
+        _, _, instance_mismatches, _, renumbered = benchmark.diff_payloads(
+            first, labels + pairs((1, 7), (2, 5)), 4, exact_ids=True)
+        self.assertEqual((instance_mismatches, renumbered), (2, False))
+
+    def test_grid_size_matches_the_server(self):
+        # Float rounding of the centimeter values no longer adds a layer.
+        self.assertEqual(benchmark.grid_size(-0.3, 0.3, 0.1), 6)
+        self.assertEqual(benchmark.grid_size(-3.0, 3.0, 0.03), 200)
+        self.assertEqual(benchmark.grid_size(-64.0, 64.0, 0.1), 1280)
+        self.assertEqual(benchmark.grid_size(-1.0, 7.0, 0.1), 80)
+        # Past ~2^21 voxels the rounding exceeds a voxel; whole counts stay.
+        self.assertEqual(benchmark.grid_size(-200000.0, 200000.0, 0.1), 4000000)
+        self.assertEqual(benchmark.grid_size(0.0, 3.0, 1e-6), 3000000)
+        # A partial voxel still adds one.
+        self.assertEqual(benchmark.grid_size(0.0, 0.35, 0.1), 4)
+        self.assertEqual(benchmark.grid_size(1.0, 0.0, -0.2), 0)
+        self.assertEqual(benchmark.grid_size(0.0, 1.0, 0.0), 0)
+
+    def test_instance_tail_is_counted_and_excluded_from_labels(self):
+        tail = b''.join(
+            benchmark.INSTANCE_PAIR.pack(index, 5) for index in (0, 1))
+        _, result, output = self.run_benchmark(
+            ['--attribute', 'instance_ids=true'], payload=b'\x0e\x0e', tail=tail)
+        self.assertEqual(result['voxel_count'], 1200000)
+        self.assertEqual(result['occupied_voxels'], 2.0)
+        self.assertEqual(result['instance_voxels'], 2.0)
+        self.assertIn('Mean voxels with an instance: 2.0', output)
+
+    def test_saved_instances_in_another_order_match(self):
+        def pairs(*indices):
+            return b''.join(benchmark.INSTANCE_PAIR.pack(index, 7) for index in indices)
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = ['--attribute', 'instance_ids=true']
+            self.run_benchmark(options + ['--save-payloads', directory],
+                               payload=b'\x0e\x0e', tail=pairs(0, 1))
+            _, result, _ = self.run_benchmark(options + ['--diff-saved', directory],
+                                              payload=b'\x0e\x0e', tail=pairs(1, 0))
+            self.assertEqual((result['diff_mismatches'], result['diff_instance_mismatches']), (0, 0))
+            self.run_benchmark(options + ['--diff-saved', directory], payload=b'\x0e\x0e',
+                               tail=pairs(0), error='Payloads differ')
+
+    def test_payload_of_the_wrong_size_is_rejected(self):
+        for options in ({'pad': False}, {'tail': b'\x00' * 16}):
+            with self.subTest(options=options):
+                self.run_benchmark(error='does not hold 1200000 labels', **options)
 
 
 if __name__ == '__main__':

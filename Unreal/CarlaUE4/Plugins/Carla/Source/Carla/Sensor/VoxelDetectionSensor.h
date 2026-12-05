@@ -140,9 +140,10 @@ private:
     // Voxels with an instance that the stream buffer has room for.
     int64 InstanceReserve = 65536;
 
-    // The stride of the oracle, i.e., the number of frames between each
-    // oracle check.
+    // Every OracleStride-th voxel is compared with the per-voxel engine
+    // query, starting at OracleOffset, which advances once per check.
     int32 OracleStride = 0;
+    int32 OracleOffset = 0;
 
     int32 GpuDevice = 0;
     

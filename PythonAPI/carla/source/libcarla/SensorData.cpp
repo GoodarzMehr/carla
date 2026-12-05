@@ -35,6 +35,8 @@
 #include <vector>
 #include <algorithm>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace carla {
 namespace sensor {
@@ -215,16 +217,124 @@ enum class EColorConverter {
   CityScapesPalette
 };
 
-template <typename T>
-static auto GetRawDataAsBuffer(T &self) {
-  auto *data = reinterpret_cast<unsigned char *>(self.data());
-  auto size = static_cast<Py_ssize_t>(sizeof(typename T::value_type) * self.size());
 #if PY_MAJOR_VERSION >= 3
-  auto *ptr = PyMemoryView_FromMemory(reinterpret_cast<char *>(data), size, PyBUF_READ);
+
+// Exports a read-only buffer over sensor data and keeps the memory alive, so
+// a memoryview of it, and anything built on the memoryview such as
+// numpy.frombuffer, can outlive the Python sensor data object. Sensor data is
+// kept through its C++ shared pointer, never through the Python object: an
+// array stored on that object, e.g. event.labels =
+// np.frombuffer(event.raw_data), would otherwise close a cycle the garbage
+// collector cannot see, since Boost.Python does not visit the __dict__ of its
+// instances. Data that is not shared, such as FakeImage, keeps its Python
+// object instead.
+struct RawDataOwner {
+  PyObject_HEAD
+  PyObject *python_owner;
+  boost::shared_ptr<const void> *cpp_owner;
+  char *data;
+  Py_ssize_t size;
+};
+
+static int RawDataOwnerGetBuffer(PyObject *self, Py_buffer *view, int flags) {
+  auto *owner = reinterpret_cast<RawDataOwner *>(self);
+  return PyBuffer_FillInfo(view, self, owner->data, owner->size, 1, flags);
+}
+
+static int RawDataOwnerTraverse(PyObject *self, visitproc visit, void *arg) {
+  Py_VISIT(reinterpret_cast<RawDataOwner *>(self)->python_owner);
+  return 0;
+}
+
+static int RawDataOwnerClear(PyObject *self) {
+  Py_CLEAR(reinterpret_cast<RawDataOwner *>(self)->python_owner);
+  return 0;
+}
+
+static void RawDataOwnerDealloc(PyObject *self) {
+  auto *owner = reinterpret_cast<RawDataOwner *>(self);
+  PyObject_GC_UnTrack(self);
+  RawDataOwnerClear(self);
+  delete owner->cpp_owner;
+  owner->cpp_owner = nullptr;
+  PyObject_GC_Del(self);
+}
+
+// Built field by field: aggregate initialization would leave fields out,
+// which -Wextra rejects.
+static PyTypeObject *GetRawDataOwnerType() {
+  static PyBufferProcs buffer_procs{};
+  static PyTypeObject type{};
+  static const bool ready = [] {
+    buffer_procs.bf_getbuffer = RawDataOwnerGetBuffer;
+    // A static type holds a reference to itself, so it is never freed.
+    Py_INCREF(reinterpret_cast<PyObject *>(&type));
+    type.tp_name = "carla.libcarla.RawDataOwner";
+    type.tp_basicsize = sizeof(RawDataOwner);
+    type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC;
+    type.tp_dealloc = RawDataOwnerDealloc;
+    type.tp_traverse = RawDataOwnerTraverse;
+    type.tp_clear = RawDataOwnerClear;
+    type.tp_as_buffer = &buffer_procs;
+    return PyType_Ready(&type) == 0;
+  }();
+  return ready ? &type : nullptr;
+}
+
+// The shared pointer that owns sensor data, or null when the data is not
+// owned by one.
+static boost::shared_ptr<const void> GetSharedOwner(carla::sensor::SensorData &sensor_data, std::true_type) {
+  return sensor_data.weak_from_this().lock();
+}
+
+template <typename T>
+static boost::shared_ptr<const void> GetSharedOwner(T &, std::false_type) {
+  return nullptr;
+}
+
+template <typename T>
+static boost::shared_ptr<const void> GetSharedOwner(T &sensor_data) {
+  return GetSharedOwner(sensor_data, std::is_base_of<carla::sensor::SensorData, T>{});
+}
+
+#endif // PY_MAJOR_VERSION >= 3
+
+template <typename T>
+static boost::python::object GetRawDataAsBuffer(boost::python::object self) {
+  T &sensor_data = boost::python::extract<T &>(self);
+  auto *data = reinterpret_cast<char *>(sensor_data.data());
+  auto size = static_cast<Py_ssize_t>(sizeof(typename T::value_type) * sensor_data.size());
+#if PY_MAJOR_VERSION >= 3
+  PyTypeObject *type = GetRawDataOwnerType();
+  if (type == nullptr) {
+    // PyType_Ready only sets an exception the first time it fails.
+    if (PyErr_Occurred() == nullptr) {
+      PyErr_SetString(PyExc_SystemError, "cannot create the raw_data owner type");
+    }
+    boost::python::throw_error_already_set();
+  }
+  boost::shared_ptr<const void> shared = GetSharedOwner(sensor_data);
+  auto *cpp_owner = shared ? new boost::shared_ptr<const void>(std::move(shared)) : nullptr;
+  auto *owner = PyObject_GC_New(RawDataOwner, type);
+  if (owner == nullptr) {
+    delete cpp_owner;
+    boost::python::throw_error_already_set();
+  }
+  owner->python_owner = nullptr;
+  owner->cpp_owner = cpp_owner;
+  if (cpp_owner == nullptr) {
+    Py_INCREF(self.ptr());
+    owner->python_owner = self.ptr();
+  }
+  owner->data = data;
+  owner->size = size;
+  PyObject_GC_Track(reinterpret_cast<PyObject *>(owner));
+  boost::python::handle<> owner_handle(reinterpret_cast<PyObject *>(owner));
+  return boost::python::object(boost::python::handle<>(PyMemoryView_FromObject(owner_handle.get())));
 #else
   auto *ptr = PyBuffer_FromMemory(data, size);
-#endif
   return boost::python::object(boost::python::handle<>(ptr));
+#endif
 }
 
 template <typename T>

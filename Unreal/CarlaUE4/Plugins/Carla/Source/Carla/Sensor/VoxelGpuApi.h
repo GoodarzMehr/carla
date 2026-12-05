@@ -15,7 +15,7 @@ extern "C"
 {
 #endif
 
-#define VOXEL_GPU_API_VERSION 3
+#define VOXEL_GPU_API_VERSION 4
 
 // A key orders the shapes that touch a voxel: a higher priority wins, then
 // the lower label, then the lower instance.
@@ -109,6 +109,9 @@ typedef struct
     double ResolveMs;
     double ReadbackMs;
     uint64_t Triangles;
+    // The triangles that may touch the grid, the only ones given slab work
+    // and scratch memory.
+    uint64_t GridTriangles;
     uint64_t Columns;
     uint64_t ShapeVoxels;
     uint64_t ExactTests;

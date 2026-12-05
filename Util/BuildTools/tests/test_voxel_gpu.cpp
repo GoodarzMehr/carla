@@ -153,6 +153,59 @@ int main()
         }
     }
 
+    // Triangles in planes across each axis, on, just inside and just outside
+    // each face of the grid, and one far away: the run keeps only triangles
+    // that may touch the grid, and a triangle on a face touches its layer.
+    // Each plane's triangle has its own footprint and a priority above the
+    // scene's, so a dropped triangle shows. Fixed keys leave the random
+    // sequence of the scene above unchanged.
+    {
+        std::vector<float> Vertices;
+        std::vector<uint32_t> Indices;
+        const auto AddTriangle = [&](const Vec (&P)[3])
+        {
+            FRefTriangle Ref;
+            for (int K = 0; K < 3; ++K)
+            {
+                for (int Row = 0; Row < 3; ++Row)
+                {
+                    Vertices.push_back(float(P[K][Row]));
+                    Ref.V[K][Row] = double(float(P[K][Row]));
+                }
+                Indices.push_back(uint32_t(Indices.size()));
+            }
+            Ref.Key = VOXEL_GPU_KEY(4, 2, 0);
+            Triangles.push_back(Ref);
+        };
+        for (int A = 0; A < 3; ++A)
+        {
+            const double Planes[] = {-1.0, -0.5, 0.0, 0.25, Size[A] - 0.25, double(Size[A]), Size[A] + 0.5,
+                                     Size[A] + 1.0};
+            for (int Index = 0; Index < 8; ++Index)
+            {
+                Vec P[3];
+                for (int K = 0; K < 3; ++K)
+                {
+                    const int B = (A + 1) % 3;
+                    const int C = (A + 2) % 3;
+                    P[K][A] = Planes[Index];
+                    P[K][B] = 3.0 + 7.0 * (Index % 4) + (K == 1 ? 1.3 : -0.4);
+                    P[K][C] = 6.0 + 12.0 * (Index / 4) + (K == 2 ? 1.1 : -0.3);
+                }
+                AddTriangle(P);
+            }
+        }
+        AddTriangle({{1000.0, 1000.0, 1000.0}, {1003.0, 1000.0, 1000.0}, {1000.0, 1003.0, 1000.0}});
+        FVoxelGpuMesh Mesh{99, Vertices.data(), uint32_t(Vertices.size() / 3), Indices.data(),
+                           uint32_t(Indices.size() / 3)};
+        VoxelGpuUploadMesh(Context, &Mesh);
+        FVoxelGpuInstance Instance{};
+        Instance.MeshKey = Mesh.Key;
+        Instance.ToGrid[0] = Instance.ToGrid[5] = Instance.ToGrid[10] = 1.0;
+        Instance.Key = VOXEL_GPU_KEY(4, 2, 0);
+        Instances.push_back(Instance);
+    }
+
     // Shapes: spheres, capsules, and boxes as hulls.
     std::vector<FVoxelGpuShape> Shapes;
     std::vector<FVoxelGpuAxis> Axes;
@@ -330,14 +383,16 @@ int main()
                 }
             }
 
-    const bool bPass = Mismatches == 0 && PairMismatches == 0 && uint64_t(RefPairs) == NumPairs;
+    // The far triangle, at least, lies outside the grid.
+    const bool bPass = Mismatches == 0 && PairMismatches == 0 && uint64_t(RefPairs) == NumPairs &&
+                       Stats.GridTriangles < Stats.Triangles;
 
     std::printf("%s: %lld of %lld voxels differ (%lld occupied); pairs %llu gpu, %lld reference, %lld differ; "
-                "triangles=%llu columns=%llu shape voxels=%llu slabs=%u\n",
+                "triangles=%llu in grid=%llu columns=%llu shape voxels=%llu slabs=%u\n",
                 bPass ? "PASS" : "FAIL",
                 (long long)Mismatches, (long long)NumVoxels, (long long)Occupied, (unsigned long long)NumPairs,
                 (long long)RefPairs, (long long)PairMismatches, (unsigned long long)Stats.Triangles,
-                (unsigned long long)Stats.Columns, (unsigned long long)Stats.ShapeVoxels, Stats.Slabs);
+                (unsigned long long)Stats.GridTriangles, (unsigned long long)Stats.Columns, (unsigned long long)Stats.ShapeVoxels, Stats.Slabs);
     VoxelGpuDestroy(Context);
     return bPass ? 0 : 1;
 }

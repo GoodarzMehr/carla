@@ -1186,14 +1186,17 @@ namespace
         return TotalTiles;
     }
 
-    // Compare every Stride-th voxel with the per-voxel engine query. The
-    // offset rotates so Stride frames cover the grid. A voxel has to match in
-    // its label, in whether it has an instance, and in that instance.
+    // Compare every Stride-th voxel, from Offset on, with the per-voxel
+    // engine query. The caller rotates the offset with its own count of
+    // checks, so Stride frames of one sensor cover the grid whatever its
+    // sensor_tick. A voxel has to match in its label, in whether it has an
+    // instance, and in that instance.
     void CheckAgainstOracle(
         const FVoxelFrame& Frame,
         const uint8* Labels,
         const TArray<TArray<FVoxelInstance>>& Instances,
-        int32 Stride
+        int32 Stride,
+        int32 Offset
     )
     {
         const int64 TotalVoxels = Frame.GetNumVoxels();
@@ -1211,8 +1214,6 @@ namespace
                 InstanceOf.Add(Voxel.Index, Voxel.Instance);
             }
         }
-
-        const int32 Offset = FCarlaEngine::GetFrameCounter() % Stride;
 
         // Counts and batch ends are computed in 64 bits, since a count plus
         // the stride or batch size can exceed an int32.
@@ -2289,6 +2290,7 @@ namespace
             ", uploads=", Report.Uploads,
             ", uploaded MB=", double(Report.UploadBytes) / 1e6,
             ", triangles=", Stats.Triangles,
+            ", in grid=", Stats.GridTriangles,
             ", columns=", Stats.Columns,
             ", shape voxels=", Stats.ShapeVoxels,
             ", double-precision tests=", Stats.ExactTests,
@@ -2563,19 +2565,39 @@ void AVoxelDetectionSensor::Set(const FActorDescription &Description)
 
     GpuDevice = FMath::Max(0, GetInt("gpu_device", 0));
 
-    // Voxels along one axis, or zero unless the count is positive and below
-    // 2^31, so it fits an int32. The count is checked before its integer
-    // conversion, so infinite, NaN and huge counts cannot overflow.
-    const auto GetGridSize = [](float Length, float Size)
+    // Voxels along one axis, or zero unless the voxel size is positive, the
+    // upper limit exceeds the lower one and the count is below 2^31, so it
+    // fits an int32. The negated tests also reject NaN, and the count is
+    // checked before its integer conversion, so huge counts cannot overflow.
+    //
+    // A count that exceeds a whole number by no more than the float
+    // rounding of the limits and the size (each a float in meters, times
+    // 100) is that whole number: [-0.3, 0.3] m in 0.1 m voxels is 6, not
+    // 7. The bound is twice the worst rounding of the count, at most half a
+    // voxel: past about 2^21 voxels per axis the rounding can exceed a
+    // voxel, and the count is then taken to the nearest whole number.
+    const auto GetGridSize = [](float Lower, float Upper, float Size)
     {
-        const float Count = Length / Size;
+        if (!(Size > 0.0f) || !(Upper > Lower))
+            return int64(0);
 
-        return (Count > 0.0f && Count < float(MAX_int32)) ? int64(FMath::CeilToDouble(Count)) : int64(0);
+        const double Count = (double(Upper) - double(Lower)) / double(Size);
+
+        const double Rounding = 2.0 * FLT_EPSILON * (
+            (FMath::Abs(double(Upper)) + FMath::Abs(double(Lower))) / double(Size) +
+            Count
+        );
+
+        const double Tolerance = FMath::Min(Rounding, 0.5);
+
+        const double Rounded = FMath::CeilToDouble(Count - Tolerance);
+
+        return (Rounded > 0.0 && Rounded < double(MAX_int32)) ? int64(Rounded) : int64(0);
     };
 
-    const int64 SizeX = GetGridSize(Front - Back, BoxSize);
-    const int64 SizeY = GetGridSize(Right - Left, BoxSize);
-    const int64 SizeZ = GetGridSize(Top - Bottom, BoxSize);
+    const int64 SizeX = GetGridSize(Back, Front, BoxSize);
+    const int64 SizeY = GetGridSize(Left, Right, BoxSize);
+    const int64 SizeZ = GetGridSize(Bottom, Top, BoxSize);
 
     // Voxels are indexed with 64-bit integers, so the limit is memory: the
     // labels of one frame may take at most half of it, since the stream's
@@ -2590,34 +2612,25 @@ void AVoxelDetectionSensor::Set(const FActorDescription &Description)
     GridSizeY = bValidGrid ? int32(SizeY) : 0;
     GridSizeZ = bValidGrid ? int32(SizeZ) : 0;
 
+    // Shipping builds drop UE_LOG, and clients need the grid size to read
+    // the payload, so both messages go through the LibCarla log.
     if (!bValidGrid)
     {
-        UE_LOG(
-            LogCarla,
-            Error,
-            TEXT("VoxelDetectionSensor: limits x %g to %g m, y %g to %g m, z %g to %g m and voxel size %g m ")
-            TEXT("do not give a grid of 1 to %lld voxels, half of this machine's memory in bytes. Each front, ")
-            TEXT("right and upper limit must exceed its opposite limit; otherwise increase voxel_size or bring ")
-            TEXT("the limits closer."),
-            Back / M_TO_CM,
-            Front / M_TO_CM,
-            Left / M_TO_CM,
-            Right / M_TO_CM,
-            Bottom / M_TO_CM,
-            Top / M_TO_CM,
-            BoxSize / M_TO_CM,
-            MaxVoxels
+        carla::log_warning(
+            "VoxelDetectionSensor: limits x", Back / M_TO_CM, "to", Front / M_TO_CM,
+            "m, y", Left / M_TO_CM, "to", Right / M_TO_CM,
+            "m, z", Bottom / M_TO_CM, "to", Top / M_TO_CM,
+            "m and voxel size", BoxSize / M_TO_CM,
+            "m do not give a grid of 1 to", MaxVoxels,
+            "voxels, half of this machine's memory in bytes. voxel_size must be positive and each front, right",
+            "and upper limit must exceed its opposite limit; otherwise increase voxel_size or bring the limits",
+            "closer."
         );
     }
 
-    UE_LOG(
-        LogCarla,
-        Log,
-        TEXT("VoxelDetectionSensor: Grid size %d x %d x %d = %lld voxels"),
-        GridSizeX,
-        GridSizeY,
-        GridSizeZ,
-        int64(GridSizeX) * GridSizeY * GridSizeZ
+    carla::log_warning(
+        "VoxelDetectionSensor: grid size", GridSizeX, "x", GridSizeY, "x", GridSizeZ,
+        "=", int64(GridSizeX) * GridSizeY * GridSizeZ, "voxels"
     );
 }
 
@@ -2807,7 +2820,11 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
     const double InstanceEnd = FPlatformTime::Seconds();
 
     if (OracleStride > 0)
-        CheckAgainstOracle(Frame, Labels, Instances, OracleStride);
+    {
+        CheckAgainstOracle(Frame, Labels, Instances, OracleStride, OracleOffset);
+
+        OracleOffset = (OracleOffset + 1) % OracleStride;
+    }
 
     const double OracleEnd = FPlatformTime::Seconds();
 

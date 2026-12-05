@@ -34,12 +34,17 @@ sits at that height in the sensor frame.
 later run frame by frame. Use the same map, spawn point and attributes for both.
 Use --attribute oracle_stride=N to compare every Nth voxel with a per-voxel engine
 query inside the server; the results are in the server log.
+
+With --attribute instance_ids=true the payload holds the labels followed by
+(voxel index, instance ID) pairs of little-endian uint64 in no particular order.
+--diff-saved compares the labels voxel by voxel and the pairs by voxel index.
 """
 
 import argparse
 import json
 import math
 import statistics
+import struct
 import time
 
 from pathlib import Path
@@ -61,22 +66,83 @@ def receive_frame(queue, frame, timeout):
                                'another client may be ticking' % (frame, data.frame))
 
 
-def diff_payloads(first, second, max_examples=5):
+INSTANCE_PAIR = struct.Struct('<QQ')
+
+
+def float32(value):
+    '''Round to the nearest float32, as the server stores attributes.'''
+    return struct.unpack('<f', struct.pack('<f', value))[0]
+
+
+def grid_size(lower, upper, voxel_size):
+    '''Voxels along one axis as the server counts them, or 0 if invalid.
+
+    The server converts each float attribute to centimeters in float32 and
+    rounds the count up, but a count that exceeds a whole number by no more
+    than that float rounding, capped at half a voxel, is the whole number.
+    '''
+    lower_cm = float32(100.0 * float32(lower))
+    upper_cm = float32(100.0 * float32(upper))
+    size_cm = float32(100.0 * float32(voxel_size))
+    if not size_cm > 0 or not upper_cm > lower_cm:
+        return 0
+    count = (upper_cm - lower_cm) / size_cm
+    rounding = 2.0 * 2.0 ** -23 * ((abs(upper_cm) + abs(lower_cm)) / size_cm + count)
+    tolerance = min(rounding, 0.5)
+    rounded = math.ceil(count - tolerance)
+    return rounded if 0 < rounded < 2147483647 else 0
+
+
+def check_payload(payload, label_count, instance_ids):
+    '''Raise unless the payload has label_count labels and whole instance pairs.'''
+    tail = len(payload) - label_count
+    if tail < 0 or (tail and not instance_ids) or tail % INSTANCE_PAIR.size:
+        raise RuntimeError('Payload of %d bytes does not hold %d labels%s' %
+                           (len(payload), label_count,
+                            ' and whole instance pairs' if instance_ids else ''))
+
+
+def read_instances(payload, label_count):
+    '''Map each voxel index in the instance tail to its instance ID.'''
+    instances = {}
+    for index, instance in INSTANCE_PAIR.iter_unpack(memoryview(payload)[label_count:]):
+        if index >= label_count:
+            raise RuntimeError('Instance pair for voxel %d past the %d labels' % (index, label_count))
+        if index in instances:
+            raise RuntimeError('Voxel %d has two instance pairs' % index)
+        instances[index] = instance
+    return instances
+
+
+def diff_payloads(first, second, label_count, max_examples=5, exact_ids=False):
     '''Count differing voxels; equal 1 MiB slices are skipped at memcmp speed.
 
-    Returns the number of differing bytes and up to max_examples
-    (flat index, first label, second label) tuples.
+    The first label_count bytes of each payload are labels. Any bytes after
+    them are (voxel index, instance ID) pairs, compared by voxel index since
+    their order is not fixed. Instance IDs come from actor IDs, which differ
+    between server sessions, so they are matched one to one first: each
+    first ID maps to the second ID most of its voxels carry, and two first
+    IDs cannot map to the same second ID. With exact_ids, as for two runs in
+    one session, IDs must be equal instead. A voxel differs when it has an
+    instance in one payload only or its IDs do not match.
+
+    Returns the number of differing labels, up to max_examples
+    (flat index, first label, second label) tuples, the number of voxels
+    whose instance differs, up to max_examples
+    (flat index, first instance, second instance) tuples, where None means
+    the voxel has no instance, and whether any matched ID was renumbered.
     '''
-    if len(first) != len(second):
-        raise RuntimeError('Payload sizes differ: %d vs %d bytes' % (len(first), len(second)))
+    for payload in (first, second):
+        check_payload(payload, label_count, True)
     slice_size = 1 << 20
     first_view = memoryview(first)
     second_view = memoryview(second)
     mismatches = 0
     examples = []
-    for begin in range(0, len(first), slice_size):
-        first_slice = first_view[begin:begin + slice_size]
-        second_slice = second_view[begin:begin + slice_size]
+    for begin in range(0, label_count, slice_size):
+        end = min(begin + slice_size, label_count)
+        first_slice = first_view[begin:end]
+        second_slice = second_view[begin:end]
         if first_slice == second_slice:
             continue
         for offset, (a, b) in enumerate(zip(first_slice, second_slice)):
@@ -84,7 +150,36 @@ def diff_payloads(first, second, max_examples=5):
                 mismatches += 1
                 if len(examples) < max_examples:
                     examples.append((begin + offset, a, b))
-    return mismatches, examples
+    first_instances = read_instances(first, label_count)
+    second_instances = read_instances(second, label_count)
+    votes = {}
+    for index, a in first_instances.items():
+        b = second_instances.get(index)
+        if b is not None:
+            counts = votes.setdefault(a, {})
+            counts[b] = counts.get(b, 0) + 1
+    # Strongest pairs first; ties go to the lower IDs so the match is stable.
+    candidates = sorted(((count, a, b) for a, counts in votes.items() for b, count in counts.items()),
+                        key=lambda item: (-item[0], item[1], item[2]))
+    match = {}
+    taken = set()
+    if exact_ids:
+        candidates = [(0, a, a) for a in votes]
+    for _, a, b in candidates:
+        if a not in match and b not in taken:
+            match[a] = b
+            taken.add(b)
+    instance_mismatches = 0
+    instance_examples = []
+    for index in sorted(set(first_instances) | set(second_instances)):
+        a = first_instances.get(index)
+        b = second_instances.get(index)
+        if a is None or b is None or match.get(a) != b:
+            instance_mismatches += 1
+            if len(instance_examples) < max_examples:
+                instance_examples.append((index, a, b))
+    renumbered = any(a != b for a, b in match.items())
+    return mismatches, examples, instance_mismatches, instance_examples, renumbered
 
 
 def project_ground(world, location, carla):
@@ -119,6 +214,9 @@ def main():
                         help='write every frame payload, warmup included, for --diff-saved')
     parser.add_argument('--diff-saved', type=Path, metavar='DIR',
                         help='compare every frame payload with one written by --save-payloads')
+    parser.add_argument('--exact-instance-ids', action='store_true',
+                        help='with --diff-saved, require equal instance IDs instead of a one-to-one '
+                             'renumbering; for runs in one server session')
     parser.add_argument('--yaw', type=float, default=0.0,
                         help='rotation added to the selected map spawn point, in degrees')
     parser.add_argument('--pitch', type=float, default=0.0)
@@ -153,6 +251,8 @@ def main():
     names = set(attributes) | {name for pair in limits for name in pair} | {'voxel_size',
                                'tile_x', 'tile_y', 'tile_z',
                                'use_complex_collision', 'ignore_self'}
+    if blueprint.has_attribute('instance_ids'):
+        names.add('instance_ids')
     converters = {
         carla.ActorAttributeType.Bool: 'as_bool',
         carla.ActorAttributeType.Int: 'as_int',
@@ -173,9 +273,14 @@ def main():
     for low, high in limits:
         if values[high] <= values[low]:
             parser.error('%s must exceed %s' % (high, low))
-    sizes = [math.ceil((values[high] - values[low]) / values['voxel_size']) for low, high in limits]
-    if sizes[0] * sizes[1] * sizes[2] > 2147483647:
-        parser.error('voxel grid exceeds the sensor\'s 32-bit index capacity')
+    try:
+        sizes = [grid_size(values[low], values[high], values['voxel_size']) for low, high in limits]
+    except OverflowError:
+        parser.error('voxel dimensions must fit a float32')
+    if min(sizes) < 1:
+        parser.error('each axis must hold 1 to 2147483646 voxels as the server counts them')
+    label_count = sizes[0] * sizes[1] * sizes[2]
+    instance_ids = bool(values.get('instance_ids', False))
     if args.diff_saved and not args.diff_saved.is_dir():
         parser.error('diff-saved directory %s does not exist' % args.diff_saved)
     if args.save_payloads:
@@ -229,8 +334,10 @@ def main():
     latencies = []
     tick_latencies = []
     occupied = 0
-    voxel_count = 0
+    instance_voxels = 0
     diff_mismatches = 0
+    diff_instance_mismatches = 0
+    diff_renumbered = False
     try:
         settings = world.get_settings()
         settings.synchronous_mode = True
@@ -252,6 +359,7 @@ def main():
             payload = bytes(data.raw_data)
             if not payload:
                 raise RuntimeError('Frame %d: empty voxel payload' % frame)
+            check_payload(payload, label_count, instance_ids)
             frame_file = 'frame_%03d.bin' % index
             if args.save_payloads:
                 (args.save_payloads / frame_file).write_bytes(payload)
@@ -259,24 +367,37 @@ def main():
                 saved_path = args.diff_saved / frame_file
                 if not saved_path.is_file():
                     raise RuntimeError('No saved payload %s' % saved_path)
-                mismatches, examples = diff_payloads(saved_path.read_bytes(), payload)
+                mismatches, examples, instance_mismatches, instance_examples, renumbered = diff_payloads(
+                    saved_path.read_bytes(), payload, label_count, exact_ids=args.exact_instance_ids)
+                diff_renumbered = diff_renumbered or renumbered
                 diff_mismatches += mismatches
+                diff_instance_mismatches += instance_mismatches
                 if mismatches:
                     print('Frame %d: %d voxels differ from %s' % (index, mismatches, saved_path))
                     for flat, saved_label, label in examples:
                         x, rest = divmod(flat, sizes[1] * sizes[2])
                         y, z = divmod(rest, sizes[2])
                         print('  voxel (%d, %d, %d): saved %d, now %d' % (x, y, z, saved_label, label))
+                if instance_mismatches:
+                    print('Frame %d: %d voxel instances differ from %s' %
+                          (index, instance_mismatches, saved_path))
+                    for flat, saved_instance, instance in instance_examples:
+                        x, rest = divmod(flat, sizes[1] * sizes[2])
+                        y, z = divmod(rest, sizes[2])
+                        print('  voxel (%d, %d, %d): saved instance %s, now %s' %
+                              (x, y, z, saved_instance, instance))
             if index >= args.warmup:
                 latencies.append(elapsed)
                 tick_latencies.append(tick_elapsed)
-                voxel_count = len(payload)
-                occupied += voxel_count - payload.count(0)
+                occupied += label_count - payload.count(0, 0, label_count)
+                instance_voxels += (len(payload) - label_count) // INSTANCE_PAIR.size
             # Release event storage and byte copies before receiving another large frame.
             del data, payload
 
-        print('%d voxels/frame, mean occupied voxels %.1f' %
-              (voxel_count, occupied / args.frames))
+        print('%d x %d x %d = %d voxels/frame, mean occupied voxels %.1f' %
+              (sizes[0], sizes[1], sizes[2], label_count, occupied / args.frames))
+        if instance_ids:
+            print('Mean voxels with an instance: %.1f' % (instance_voxels / args.frames))
         print('Capture latency: median %.2f ms, min %.2f ms, max %.2f ms' %
               (1000 * statistics.median(latencies), 1000 * min(latencies),
                1000 * max(latencies)))
@@ -285,7 +406,11 @@ def main():
         if args.diff_saved:
             print('Payload diff against %s: %d mismatched voxels over %d frames' %
                   (args.diff_saved, diff_mismatches, args.warmup + args.frames))
-            if diff_mismatches:
+            if instance_ids:
+                print('Instance diff against %s: %d mismatched voxel instances over %d frames%s' %
+                      (args.diff_saved, diff_instance_mismatches, args.warmup + args.frames,
+                       '; instance IDs were renumbered one to one' if diff_renumbered else ''))
+            if diff_mismatches or diff_instance_mismatches:
                 raise RuntimeError('Payloads differ from %s' % args.diff_saved)
         result = {
             'preset': args.preset,
@@ -296,14 +421,18 @@ def main():
             'tiles': tiles,
             'frames': args.frames,
             'warmup': args.warmup,
-            'voxel_count': voxel_count,
+            'grid_size': sizes,
+            'voxel_count': label_count,
             'occupied_voxels': occupied / args.frames,
+            'instance_voxels': instance_voxels / args.frames if instance_ids else None,
             'capture_median_ms': 1000 * statistics.median(latencies),
             'capture_min_ms': 1000 * min(latencies),
             'capture_max_ms': 1000 * max(latencies),
             'tick_median_ms': 1000 * statistics.median(tick_latencies),
             'ground_offset': ground_offset,
-            'diff_mismatches': diff_mismatches if args.diff_saved else None
+            'diff_mismatches': diff_mismatches if args.diff_saved else None,
+            'diff_instance_mismatches': (diff_instance_mismatches
+                                         if args.diff_saved and instance_ids else None)
         }
     finally:
         try:

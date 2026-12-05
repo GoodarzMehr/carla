@@ -15,6 +15,8 @@
 
 #include <cuda_runtime.h>
 #include <cub/device/device_scan.cuh>
+#include <cub/device/device_select.cuh>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <emmintrin.h>
 
@@ -644,11 +646,11 @@ namespace
         }
     }
 
-    // Writes triangle T's axes at unit L1 length, with its range along each
-    // widened by the voxel's radius, 0.5, and returns the band that bounds
-    // the rounding of a test against them. An axis of zero length separates
-    // nothing and passes every voxel. Q holds the vertices relative to voxel
-    // Begin.
+    // Writes the axes of the triangle in slot T of NumTriangles at unit L1
+    // length, with its range along each widened by the voxel's radius, 0.5,
+    // and returns the band that bounds the rounding of a test against them.
+    // An axis of zero length separates nothing and passes every voxel. Q
+    // holds the vertices relative to voxel Begin.
     __device__ float WriteAxes(
         const double (*Directions)[3],
         const double (*Q)[3],
@@ -711,10 +713,106 @@ namespace
         return float(8.0 * FLT_EPSILON * (Magnitude + Extent + 2.0));
     }
 
+    // The last instance whose first triangle is at or before T.
+    __device__ uint32_t FindInstance(const FInstanceGpu* Instances, uint32_t NumInstances, uint64_t T)
+    {
+        uint32_t Low = 0;
+        uint32_t High = NumInstances;
+
+        while (High - Low > 1)
+        {
+            const uint32_t Middle = (Low + High) / 2;
+
+            if (Instances[Middle].FirstTriangle <= T)
+                Low = Middle;
+            else
+                High = Middle;
+        }
+
+        return Low;
+    }
+
+    // Loads triangle Local of an instance into V, in grid space, and finds
+    // the voxels [Begin, End) within [Lower, Upper) it may touch. Returns
+    // false when there are none.
+    __device__ bool GetTriangleBox(
+        const FInstanceGpu& Instance,
+        uint64_t Local,
+        const int32_t* Lower,
+        const int32_t* Upper,
+        double (*V)[3],
+        int32_t* Begin,
+        int32_t* End
+    )
+    {
+        LoadTriangle(Instance, Local, V);
+
+        double Min[3] = {INFINITY, INFINITY, INFINITY};
+        double Max[3] = {-INFINITY, -INFINITY, -INFINITY};
+
+        for (int Vertex = 0; Vertex < 3; ++Vertex)
+        {
+            for (int Axis = 0; Axis < 3; ++Axis)
+            {
+                Min[Axis] = fmin(Min[Axis], V[Vertex][Axis]);
+                Max[Axis] = fmax(Max[Axis], V[Vertex][Axis]);
+            }
+        }
+
+        // Voxel I spans [I, I + 1], so it may touch [Min, Max] when
+        // ceil(Min) - 1 <= I <= floor(Max). A heightfield also reaches its
+        // skin, and its edge test EdgeSlack outside the triangle, which in
+        // barycentric coordinates is within twice EdgeSlack of its extent
+        // past its bounds.
+        const bool bSurface = (Instance.Flags & VOXEL_GPU_HEIGHTFIELD) != 0;
+
+        bool bEmpty = false;
+
+        for (int Axis = 0; Axis < 3; ++Axis)
+        {
+            const double Reach = bSurface ? Instance.Skin + 2.0 * EdgeSlack * (Max[Axis] - Min[Axis]) : 0.0;
+
+            Begin[Axis] = ClampIndex(ceil(Min[Axis] - Reach) - 1.0, Lower[Axis], Upper[Axis]);
+            End[Axis] = ClampIndex(floor(Max[Axis] + Reach) + 1.0, Lower[Axis], Upper[Axis]);
+
+            bEmpty = bEmpty || Begin[Axis] >= End[Axis] || !(Min[Axis] == Min[Axis]) || !(Max[Axis] == Max[Axis]);
+        }
+
+        return !bEmpty;
+    }
+
+    // Whether triangle T of the frame may touch a voxel of the grid. Only
+    // those are prepared per slab, so a mesh that reaches far past the grid
+    // takes neither slab work nor scratch memory for the rest of its
+    // triangles. A triangle that may touch a slab passes, since clamping to
+    // the grid instead of the slab cannot empty its voxel box.
+    struct FTouchesGrid
+    {
+        const FInstanceGpu* Instances;
+        uint32_t NumInstances;
+        int32_t Size[3];
+
+        __device__ bool operator()(uint64_t T) const
+        {
+            const FInstanceGpu& Instance = Instances[FindInstance(Instances, NumInstances, T)];
+
+            const int32_t Lower[3] = {0, 0, 0};
+
+            double V[3][3];
+            int32_t Begin[3];
+            int32_t End[3];
+
+            return GetTriangleBox(Instance, T - Instance.FirstTriangle, Lower, Size, V, Begin, End);
+        }
+    };
+
+    // Prepares the frame's triangles Kept[0, NumKept) for one slab, each at
+    // its index K in that list.
     __global__ void PrepareTriangles(
         const FInstanceGpu* Instances,
         uint32_t NumInstances,
-        uint64_t NumTriangles,
+        const uint64_t* Kept,
+        uint64_t NumKept,
         int32_t SlabBegin,
         int32_t SlabEnd,
         int32_t SizeY,
@@ -724,72 +822,31 @@ namespace
         uint64_t* Columns
     )
     {
-        for (uint64_t T = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x; T < NumTriangles; T += uint64_t(gridDim.x) * blockDim.x)
+        for (uint64_t K = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x; K < NumKept; K += uint64_t(gridDim.x) * blockDim.x)
         {
-            // The last instance whose first triangle is at or before T.
-            uint32_t Low = 0;
-            uint32_t High = NumInstances;
+            const uint64_t T = Kept[K];
 
-            while (High - Low > 1)
-            {
-                const uint32_t Middle = (Low + High) / 2;
+            const uint32_t Found = FindInstance(Instances, NumInstances, T);
 
-                if (Instances[Middle].FirstTriangle <= T)
-                    Low = Middle;
-                else
-                    High = Middle;
-            }
-
-            const FInstanceGpu& Instance = Instances[Low];
+            const FInstanceGpu& Instance = Instances[Found];
 
             FPrepared P;
 
             P.Triangle = T - Instance.FirstTriangle;
-            P.Instance = Low;
+            P.Instance = Found;
 
-            double V[3][3];
-
-            LoadTriangle(Instance, P.Triangle, V);
-
-            double Min[3] = {INFINITY, INFINITY, INFINITY};
-            double Max[3] = {-INFINITY, -INFINITY, -INFINITY};
-
-            for (int Vertex = 0; Vertex < 3; ++Vertex)
-            {
-                for (int Axis = 0; Axis < 3; ++Axis)
-                {
-                    Min[Axis] = fmin(Min[Axis], V[Vertex][Axis]);
-                    Max[Axis] = fmax(Max[Axis], V[Vertex][Axis]);
-                }
-            }
-
-            // Voxel I spans [I, I + 1], so it may touch [Min, Max] when
-            // ceil(Min) - 1 <= I <= floor(Max). A heightfield also reaches
-            // its skin, and its edge test EdgeSlack outside the triangle,
-            // which in barycentric coordinates is within twice EdgeSlack of
-            // its extent past its bounds.
             const bool bSurface = (Instance.Flags & VOXEL_GPU_HEIGHTFIELD) != 0;
 
             const int32_t Lower[3] = {SlabBegin, 0, 0};
             const int32_t Upper[3] = {SlabEnd, SizeY, SizeZ};
 
-            bool bEmpty = false;
-
-            for (int Axis = 0; Axis < 3; ++Axis)
-            {
-                const double Reach = bSurface ? Instance.Skin + 2.0 * EdgeSlack * (Max[Axis] - Min[Axis]) : 0.0;
-
-                P.Begin[Axis] = ClampIndex(ceil(Min[Axis] - Reach) - 1.0, Lower[Axis], Upper[Axis]);
-                P.End[Axis] = ClampIndex(floor(Max[Axis] + Reach) + 1.0, Lower[Axis], Upper[Axis]);
-
-                bEmpty = bEmpty || P.Begin[Axis] >= P.End[Axis] || !(Min[Axis] == Min[Axis]) || !(Max[Axis] == Max[Axis]);
-            }
+            double V[3][3];
 
             // Most triangles of a large mesh miss the slab; a triangle without
             // columns is never looked up, so it needs nothing else.
-            if (bEmpty)
+            if (!GetTriangleBox(Instance, P.Triangle, Lower, Upper, V, P.Begin, P.End))
             {
-                Columns[T] = 0;
+                Columns[K] = 0;
 
                 continue;
             }
@@ -841,15 +898,15 @@ namespace
 
             // Heightfield and zero-area triangles are tested from their
             // vertices alone and need no axes.
-            P.Error = P.bExact ? 0.0f : WriteAxes(Directions, Q, P, T, NumTriangles, Axes);
+            P.Error = P.bExact ? 0.0f : WriteAxes(Directions, Q, P, K, NumKept, Axes);
 
             const int D = P.Dominant < 0 ? 2 : P.Dominant;
             const int U = (D + 1) % 3;
             const int W = (D + 2) % 3;
 
-            Prepared[T] = P;
+            Prepared[K] = P;
 
-            Columns[T] = uint64_t(P.End[U] - P.Begin[U]) * uint64_t(P.End[W] - P.Begin[W]);
+            Columns[K] = uint64_t(P.End[U] - P.Begin[U]) * uint64_t(P.End[W] - P.Begin[W]);
         }
     }
 
@@ -1276,6 +1333,8 @@ struct FVoxelGpuContext
     std::unordered_map<uint64_t, FMesh> Meshes;
 
     FDeviceArray<FInstanceGpu> Instances;
+    FDeviceArray<uint64_t> Kept;
+    FDeviceArray<uint64_t> NumKept;
     FDeviceArray<FPrepared> Prepared;
     FDeviceArray<float> TriangleAxes;
     FDeviceArray<uint64_t> Columns;
@@ -1335,6 +1394,8 @@ struct FVoxelGpuContext
     void ReleaseScratch()
     {
         Instances.Free();
+        Kept.Free();
+        NumKept.Free();
         Prepared.Free();
         TriangleAxes.Free();
         Columns.Free();
@@ -1731,6 +1792,10 @@ static int32_t RunOnce(
 
     Stats->Triangles = NumTriangles;
 
+    // The triangles that may touch the grid, in frame order; only these get
+    // slab buffers.
+    uint64_t NumKept = 0;
+
     if (!Gpu.empty())
     {
         VOXEL_GPU_CHECK(Context->Instances.Reserve(Gpu.size()));
@@ -1742,22 +1807,66 @@ static int32_t RunOnce(
             cudaMemcpyHostToDevice
         ));
 
-        VOXEL_GPU_CHECK(Context->Prepared.Reserve(NumTriangles));
-        VOXEL_GPU_CHECK(Context->TriangleAxes.Reserve(size_t(AxisValues) * NumTriangles));
-        VOXEL_GPU_CHECK(Context->Columns.Reserve(NumTriangles));
-        VOXEL_GPU_CHECK(Context->Offsets.Reserve(NumTriangles));
+        const FTouchesGrid TouchesGrid{Context->Instances.Data, uint32_t(Gpu.size()), {SizeX, SizeY, SizeZ}};
 
-        size_t ScanBytes = 0;
+        const thrust::counting_iterator<uint64_t> Triangles(0);
 
-        VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(
+        VOXEL_GPU_CHECK(Context->Kept.Reserve(NumTriangles));
+        VOXEL_GPU_CHECK(Context->NumKept.Reserve(1));
+
+        size_t SelectBytes = 0;
+
+        VOXEL_GPU_CHECK(cub::DeviceSelect::If(
             nullptr,
-            ScanBytes,
-            Context->Columns.Data,
-            Context->Offsets.Data,
-            NumTriangles
+            SelectBytes,
+            Triangles,
+            Context->Kept.Data,
+            Context->NumKept.Data,
+            NumTriangles,
+            TouchesGrid
         ));
 
-        VOXEL_GPU_CHECK(Context->ScanTemp.Reserve(std::max<size_t>(ScanBytes, 1)));
+        VOXEL_GPU_CHECK(Context->ScanTemp.Reserve(std::max<size_t>(SelectBytes, 1)));
+
+        // The selection is a pass over every triangle, counted with the
+        // preparation that it saves.
+        Context->Lap();
+
+        VOXEL_GPU_CHECK(cub::DeviceSelect::If(
+            Context->ScanTemp.Data,
+            SelectBytes,
+            Triangles,
+            Context->Kept.Data,
+            Context->NumKept.Data,
+            NumTriangles,
+            TouchesGrid
+        ));
+
+        VOXEL_GPU_CHECK(cudaMemcpy(&NumKept, Context->NumKept.Data, sizeof(NumKept), cudaMemcpyDeviceToHost));
+
+        Stats->GridTriangles = NumKept;
+
+        Stats->PrepareMs += Context->Lap();
+
+        if (NumKept > 0)
+        {
+            VOXEL_GPU_CHECK(Context->Prepared.Reserve(NumKept));
+            VOXEL_GPU_CHECK(Context->TriangleAxes.Reserve(size_t(AxisValues) * NumKept));
+            VOXEL_GPU_CHECK(Context->Columns.Reserve(NumKept));
+            VOXEL_GPU_CHECK(Context->Offsets.Reserve(NumKept));
+
+            size_t ScanBytes = 0;
+
+            VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(
+                nullptr,
+                ScanBytes,
+                Context->Columns.Data,
+                Context->Offsets.Data,
+                NumKept
+            ));
+
+            VOXEL_GPU_CHECK(Context->ScanTemp.Reserve(std::max<size_t>(ScanBytes, 1)));
+        }
     }
 
     if (NumAxes > 0)
@@ -1837,12 +1946,15 @@ static int32_t RunOnce(
 
         Stats->PrepareMs += Context->Lap();
 
-        if (NumTriangles > 0)
+        // The slab's buffers hold the kept triangles, at their index in the
+        // kept list.
+        if (NumKept > 0)
         {
-            PrepareTriangles<<<GetBlocks(NumTriangles), ThreadsPerBlock>>>(
+            PrepareTriangles<<<GetBlocks(NumKept), ThreadsPerBlock>>>(
                 Context->Instances.Data,
                 uint32_t(Gpu.size()),
-                NumTriangles,
+                Context->Kept.Data,
+                NumKept,
                 SlabBegin,
                 SlabEnd,
                 SizeY,
@@ -1861,21 +1973,21 @@ static int32_t RunOnce(
                 ScanBytes,
                 Context->Columns.Data,
                 Context->Offsets.Data,
-                NumTriangles
+                NumKept
             ));
 
             uint64_t Last[2] = {0, 0};
 
             VOXEL_GPU_CHECK(cudaMemcpy(
                 &Last[0],
-                Context->Offsets.Data + NumTriangles - 1,
+                Context->Offsets.Data + NumKept - 1,
                 sizeof(uint64_t),
                 cudaMemcpyDeviceToHost
             ));
 
             VOXEL_GPU_CHECK(cudaMemcpy(
                 &Last[1],
-                Context->Columns.Data + NumTriangles - 1,
+                Context->Columns.Data + NumKept - 1,
                 sizeof(uint64_t),
                 cudaMemcpyDeviceToHost
             ));
@@ -1893,7 +2005,7 @@ static int32_t RunOnce(
                     Context->TriangleAxes.Data,
                     Context->Instances.Data,
                     Context->Offsets.Data,
-                    NumTriangles,
+                    NumKept,
                     NumColumns,
                     SlabBegin,
                     SizeY,
