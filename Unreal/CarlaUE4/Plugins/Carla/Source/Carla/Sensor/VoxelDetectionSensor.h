@@ -68,6 +68,8 @@ public:
     };
 
 private:
+    // Where shapes of several labels overlap a voxel, both paths keep the
+    // higher priority, then the lower label, then the lower instance ID.
     static constexpr uint8 SemanticPriority[32] = {
         0, // 0:  Unlabeled
         7, // 1:  Road
@@ -128,10 +130,12 @@ private:
     // the identifier the instance segmentation camera gives its actor.
     bool InstanceIds = false;
 
-    // Label on a CUDA GPU without PhysX queries (use_gpu): exact shapes in
-    // double precision, ties to the lower label, then the lower instance.
+    // Label on a CUDA GPU without PhysX queries (use_gpu), with exact
+    // shapes in double precision.
     bool UseGpu = false;
-    bool bReportedGpuFailure = false;
+
+    // Frames of the current GPU outage, labeled on the CPU instead.
+    uint64 GpuFallbackFrames = 0;
 
     int32 TileX = 32;
     int32 TileY = 32;

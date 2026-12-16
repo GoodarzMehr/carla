@@ -12,6 +12,7 @@
 
 #include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelSurfaceRaster.h"
 #include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelTriangleOverlap.h"
+#include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelGpuApi.h"
 #include "PxPhysicsAPI.h"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 using namespace physx;
@@ -441,6 +443,7 @@ static bool checkHeightFieldTile(const Tile& tile, const PxHeightFieldGeometry& 
             indices[i], halfExtent, triangle);
         VoxelSurfaceRaster::RasterizeMeshTriangle<true>(triangle, error, halfExtent, env.lattice, env, stats, &surface);
     }
+    VoxelSurfaceRaster::DeferHeightFieldBoundary(geometry, hfToTile, fetchExtent, halfExtent, env.lattice, env);
     VoxelSurfaceRaster::ResolveDeferred<true>(env.deferred, env.lattice, env, stats);
     surfaceStats.Add(stats);
     totals.stats.Add(stats);
@@ -452,61 +455,37 @@ static bool checkBoundsTile(const Tile& tile, const PxGeometry& geometry, const 
     TileEnv env;
     buildTile(tile, 0.0, env);
     env.setCandidate(geometry, pose, PxGeometryQuery::getWorldBounds(geometry, pose));
-    const int32_t brick[3] = {4, 4, 8};
+    const int32_t brick[3] = {4, 4, 4};
     VoxelSurfaceRaster::RasterizeBounds<true>(VoxelSurfaceRaster::GetBoundsBox(env.bounds, env.worldExtent,
         env.tileFrame, env.lattice), brick, env.lattice, env, totals.stats);
     return compareTile(env, "bounds", totals);
 }
 
-// The label rules against their definition on random candidate sets: the unique highest-priority label among the
-// overlapping candidates, or a tie between two different labels of that priority. Labels that tell instances apart
-// also tie between two instances, and otherwise keep the instance of the candidate that set them.
+// The first overlapping candidate in key order must match the semantic
+// ordering, including ties between different instances of one label.
 static bool checkLabelRules()
 {
-    const unsigned char priorities[32] = {0,7,7,1,1,1,1,2,2,1,1,1,6,6,4,3,3,1,5,5,1,1,1,1,8,1,1,1,1,1,2,2};
-    const VoxelSurfaceRaster::FLabelRules rules(priorities, 32);
-    const auto instanced = [](int label) { return label == 7 || label == 8 || (label >= 12 && label <= 19); };
+    struct Candidate { int priority, label, instance; bool overlap; };
+    const auto key = [](const Candidate& c) { return VOXEL_GPU_KEY(c.priority, c.label, c.instance); };
     std::mt19937 random(311);
-    struct Candidate { unsigned char label; unsigned short instance; bool overlap; };
-    for (int trial = 0; trial < 400000; ++trial)
+    for (int trial = 0; trial < 40000; ++trial)
     {
-        std::vector<Candidate> candidates(1 + random() % 6);
-        for (Candidate& candidate : candidates)
+        Candidate expected{};
+        std::vector<Candidate> candidates(1 + random() % 8);
+        for (Candidate& c : candidates)
         {
-            // Few labels, so candidates often share one.
-            const unsigned char label = (unsigned char)(trial % 2 ? 1 + random() % 31 : 12 + random() % 3);
-            candidate = Candidate{label, (unsigned short)(instanced(label) ? random() % 3 : 0), random() % 3 == 0};
+            c = {1 + int(random() % 3), 1 + int(random() % (trial % 2 ? 31 : 2)),
+                int(random() % 65536), random() % 2 == 0};
+            if (c.overlap && std::make_tuple(c.priority, -c.label, -c.instance) >
+                std::make_tuple(expected.priority, -expected.label, -expected.instance))
+                expected = c;
         }
-        std::stable_sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b)
-            { return priorities[a.label] > priorities[b.label]; });
-        int best = 0, expected = 0, expectedInstance = 0;
-        for (const Candidate& candidate : candidates)
-            if (candidate.overlap) best = std::max(best, int(priorities[candidate.label]));
-        for (const Candidate& candidate : candidates)
-            if (candidate.overlap && priorities[candidate.label] == best)
-            {
-                const bool same = expected == candidate.label && expectedInstance == candidate.instance;
-                expected = expected == 0 || same ? candidate.label : -1;
-                expectedInstance = candidate.instance;
-            }
-        unsigned char state = 0;
-        unsigned short instance = 0xFFFF;
-        for (const Candidate& candidate : candidates)
-        {
-            const unsigned char priority = priorities[candidate.label];
-            const bool closed = instanced(candidate.label) ?
-                rules.IsClosed(state, candidate.label, priority, candidate.instance, [&]() { return instance; }) :
-                rules.IsClosed(state, candidate.label, priority);
-            if (!closed && candidate.overlap && !rules.Apply(state, candidate.label) && instanced(candidate.label))
-                instance = candidate.instance;
-        }
-        const int actual = state & VoxelSurfaceRaster::TieFlag ? -1 : state;
-        if (actual != expected || (actual > 0 && instanced(actual) && instance != expectedInstance))
-        {
-            fprintf(stderr, "Label rules: trial=%d expected=%d/%d actual=%d/%d\n", trial, expected, expectedInstance,
-                actual, int(instance));
+        std::sort(candidates.begin(), candidates.end(), [&](const Candidate& a, const Candidate& b)
+            { return key(a) > key(b); });
+        const auto hit = std::find_if(candidates.begin(), candidates.end(), [](const Candidate& c) { return c.overlap; });
+        if ((hit != candidates.end()) != expected.overlap ||
+            (expected.overlap && (hit->label != expected.label || hit->instance != expected.instance)))
             return false;
-        }
     }
     return true;
 }
@@ -596,6 +575,23 @@ int main()
 
     if (!checkLabelRules() || !checkClip() || !checkDegenerate()) return 1;
 
+    Totals totals;
+
+    // Near contact with a highly nonuniform mesh about 2 km from the origin.
+    // A world error allowance of just 2 epsilons produced a false positive.
+    {
+        PxTriangleMesh* mesh = makeMesh(*physics, *cooking, {{-15,-10,0}, {15,-10,0}, {0,16,0}}, {0,1,2});
+        const PxMeshScale scale(PxVec3(.0570799187f, 2.19082046f, 2.59649801f),
+            PxQuat(.214795783f, -.0505393185f, -.241168797f, .945064127f));
+        const PxTransform pose(PxVec3(182237.859f, 197087.031f, 181913.234f),
+            PxQuat(-.540716112f, -.31214422f, .681047738f, .382578731f));
+        const PxTransform sensor(PxVec3(182237.594f, 197085.844f, 181915.203f),
+            PxQuat(.380764514f, .026725607f, .108133473f, .91793859f));
+        const Tile tile{{1, 1, 1}, 3.5f, PxVec3(1), sensor, PxVec3(-1.75f)};
+        if (!checkMeshTile(tile, PxTriangleMeshGeometry(mesh, scale), pose, 0., totals)) return 2;
+        mesh->release();
+    }
+
     // Undulating terrain, a flat plane, a plane far from its mesh origin, and both again with the BVH34 midphase.
     std::vector<PxVec3> vertices;
     std::vector<PxU32> indices;
@@ -629,7 +625,6 @@ int main()
         hull.push_back(PxVec3(value(random) * 30, value(random) * 20, value(random) * 25));
     PxConvexMesh* convex = makeConvex(*physics, *cooking, hull);
 
-    Totals totals;
     const auto start = std::chrono::steady_clock::now();
     for (PxTriangleMesh* mesh : {terrain, plane, shifted, terrain34, plane34})
     for (const PxVec3 scale : {PxVec3(1), PxVec3(.6f,1.7f,.8f), PxVec3(-1,1.2f,.7f)})
@@ -686,6 +681,48 @@ int main()
             fprintf(stderr, "  geometry=%d offset=%g variant=%d\n", int(geometry->getType()), offset.x, variant);
             return 3;
         }
+    }
+
+    // A hole in the last cell leaves the far corner without a triangle, yet PhysX tests it as a vertex. The second
+    // voxel lies just outside row 0, where only PhysX's barycentric edge tolerance of 1e-4 lets a box edge hit the
+    // boundary triangle; without that tolerance in the band, the raster declares it outside.
+    for (bool hole : {true, false})
+    {
+        PxHeightFieldSample samples[9]{};
+        if (hole)
+        {
+            samples[4].materialIndex0 = PxHeightFieldMaterial::eHOLE;
+            samples[4].materialIndex1 = PxHeightFieldMaterial::eHOLE;
+        }
+        else
+        {
+            samples[0].height = -499;
+            samples[1].height = 396;
+        }
+        PxHeightFieldDesc desc;
+        desc.nbRows = desc.nbColumns = 3;
+        desc.samples.data = samples;
+        desc.samples.stride = sizeof(samples[0]);
+        desc.flags = PxHeightFieldFlag::eNO_BOUNDARY_EDGES;
+        desc.thickness = -1.f;
+        PxHeightField* field = cooking->createHeightField(desc, physics->getPhysicsInsertionCallback());
+        if (!field) return 4;
+        const float quad = hole ? 50.f : 100.f;
+        const PxHeightFieldGeometry geometry(field, PxMeshGeometryFlags(), 1.f / 64.f, quad, quad);
+        const PxTransform pose = hole ? PxTransform(PxIdentity) :
+            PxTransform(PxVec3(0, -400, 0), PxQuat(PxHalfPi, PxVec3(1, 0, 0)));
+        const PxTransform sensor = hole ? PxTransform(PxVec3(100, 0, 100)) :
+            PxTransform(PxVec3(-5.135674f, -454.451721f, 1.82600474f),
+                PxQuat(.00443019299f, .00904982258f, .0152168181f, .999833465f));
+        const Tile tile{{1, 1, 1}, 10.f, PxVec3(1), sensor, PxVec3(-5)};
+        VoxelSurfaceRaster::FRasterStats stats;
+        if (!PxGeometryQuery::overlap(PxBoxGeometry(PxVec3(5)), sensor, geometry, pose) ||
+            !checkHeightFieldTile(tile, geometry, pose, totals, stats))
+        {
+            fprintf(stderr, "Heightfield edge regression (hole=%d)\n", int(hole));
+            return 4;
+        }
+        field->release();
     }
 
     // Landscapes: heightfields turned so their height axis is world z, with smooth, rough and spiky terrain and holes,

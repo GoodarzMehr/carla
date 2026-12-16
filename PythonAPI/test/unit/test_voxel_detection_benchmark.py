@@ -167,6 +167,13 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
             with self.subTest(attribute=attribute):
                 self.run_benchmark(['--attribute', attribute], argument_error=True)
 
+    def test_small_positive_interval_does_not_round_down_to_zero(self):
+        self.assertEqual(benchmark.grid_size(50, 50.00001, 0.1), 1)
+        self.assertEqual(benchmark.grid_size(-50.00001, -50, 0.1), 1)
+        self.assertEqual(benchmark.grid_size(50, 50.00000001, 0.1), 0)
+        self.assertEqual(benchmark.grid_size(0, 1, float('inf')), 0)
+        self.assertEqual(benchmark.grid_size(0, float('inf'), 0.1), 0)
+
     def test_ground_offset_places_sensor_relative_to_projected_ground(self):
         sensors, result, output = self.run_benchmark(['--ground-offset', '-0.537'], ground=-0.5)
         self.assertAlmostEqual(sensors[0].transform.location.z, 0.037)
@@ -198,6 +205,24 @@ class TestVoxelDetectionBenchmark(unittest.TestCase):
             self.assertIn('0 mismatched voxels over 3 frames', output)
             self.run_benchmark(['--diff-saved', directory], payload=b'\x02\x03\x05',
                                error='Payloads differ')
+
+    def test_save_cannot_overwrite_comparison_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / 'baseline'
+            baseline.mkdir()
+            reference = baseline / 'meta.json'
+            reference.write_text('original')
+            for output in (baseline, Path(directory) / 'alias'):
+                with self.subTest(output=output):
+                    if output != baseline:
+                        try:
+                            output.symlink_to(baseline, target_is_directory=True)
+                        except (NotImplementedError, OSError) as error:
+                            self.skipTest('Cannot create directory symlink: %s' % error)
+                    self.run_benchmark(['--diff-saved', str(baseline), '--save-payloads', str(output)],
+                                       argument_error=True)
+                    self.assertEqual(reference.read_text(), 'original')
+                    self.assertEqual(list(baseline.iterdir()), [reference])
 
     def test_missing_diff_directory_is_rejected_before_changing_world_settings(self):
         with tempfile.TemporaryDirectory() as directory:

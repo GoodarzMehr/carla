@@ -22,8 +22,10 @@ Reported latency includes world.tick(), sensor processing and delivery.
 Python payload inspection is excluded. Use the same static scene for timing.
 Use --attribute show_calculation_time=true for sensor timings in the server log.
 The log separates frame wall phases from worker timings summed over tiles for
-gathering, triangle fetches, surface rasterization, PhysX queries, and priority
-ties. Worker timings are not frame latency.
+gathering, fetching triangle indices, surface rasterization and PhysX queries.
+The sum of worker times is different from frame latency.
+Both backends prefer higher priority, then lower label and lower instance ID.
+Older CPU captures used PhysX hit order to resolve ties.
 
 The ground is projected below the spawn point and reported relative to the sensor;
 a warning is printed when it falls outside the voxel grid, because timings would
@@ -84,12 +86,12 @@ def grid_size(lower, upper, voxel_size):
     lower_cm = float32(100.0 * float32(lower))
     upper_cm = float32(100.0 * float32(upper))
     size_cm = float32(100.0 * float32(voxel_size))
-    if not size_cm > 0 or not upper_cm > lower_cm:
+    if not all(map(math.isfinite, (lower_cm, upper_cm, size_cm))) or size_cm <= 0 or upper_cm <= lower_cm:
         return 0
     count = (upper_cm - lower_cm) / size_cm
     rounding = 2.0 * 2.0 ** -23 * ((abs(upper_cm) + abs(lower_cm)) / size_cm + count)
     tolerance = min(rounding, 0.5)
-    rounded = math.ceil(count - tolerance)
+    rounded = 1 if count <= 1 else math.ceil(count - tolerance)
     return rounded if 0 < rounded < 2147483647 else 0
 
 
@@ -285,6 +287,8 @@ def main():
         parser.error('diff-saved directory %s does not exist' % args.diff_saved)
     if args.save_payloads:
         args.save_payloads.mkdir(parents=True, exist_ok=True)
+        if args.diff_saved and args.save_payloads.samefile(args.diff_saved):
+            parser.error('--save-payloads and --diff-saved must use different directories')
 
     print('preset=%s host=%s port=%d' % (args.preset, args.host, args.port))
     print('Voxel attributes: ' + ', '.join('%s=%s' % (name, value)

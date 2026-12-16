@@ -404,30 +404,18 @@ namespace
         return Low < High;
     }
 
-    // PhysX's heightfield rules (GuOverlapTestsHF.cpp, intersectHeightField
-    // Box), with the triangle V in grid space and S in sample space: a box
-    // corner within the thickness of the surface the heightfield has under
-    // it, a box edge hitting the triangle, or a triangle vertex inside the
-    // box. PhysX has no face test, and neither has this. PhysX also takes a
-    // vertex only where its heightfield is convex or ends, which this does
-    // not follow.
+    // Two of PhysX's heightfield rules (GuOverlapTestsHF.cpp, intersect
+    // HeightFieldBox) for the triangle S in sample space: a box corner within
+    // the thickness of the surface the heightfield has under it, or a box
+    // edge hitting the triangle. PhysX has no face test, and neither has
+    // this. Its third rule, a query vertex inside the box, applies to the
+    // vertices uploaded on their own, so a concave vertex never counts.
     __device__ bool BoxTouchesSurface(
         const double* Center,
-        const double (*V)[3],
         const double (*S)[3],
         const FInstanceGpu& Instance
     )
     {
-        for (int Vertex = 0; Vertex < 3; ++Vertex)
-        {
-            if (
-                fabs(V[Vertex][0] - Center[0]) < 0.5 &&
-                fabs(V[Vertex][1] - Center[1]) < 0.5 &&
-                fabs(V[Vertex][2] - Center[2]) < 0.5
-            )
-                return true;
-        }
-
         const FSurfaceTriangle T = GetSurfaceTriangle(S);
 
         // Corners in sample space, from the center and half the grid axes,
@@ -1013,6 +1001,26 @@ namespace
 
                 LoadTriangle(Instance, P.Triangle, V);
 
+                // A heightfield query vertex, uploaded as a triangle of three
+                // equal indices, touches the voxel that holds it strictly
+                // inside, if any.
+                if (bSurface && P.Dominant < 0)
+                {
+                    const int32_t K = ClampIndex(floor(V[0][D]), First, Last);
+
+                    Cell[D] = K;
+
+                    if (
+                        K < Last &&
+                        fabs(V[0][D] - (K + 0.5)) < 0.5 &&
+                        fabs(V[0][U] - (Cell[U] + 0.5)) < 0.5 &&
+                        fabs(V[0][W] - (Cell[W] + 0.5)) < 0.5
+                    )
+                        atomicMax(Keys + GetSlabIndex(Cell, SlabBegin, SizeY, SizeZ), Instance.Key);
+
+                    continue;
+                }
+
                 if (bSurface)
                     LoadSamples(Instance, P.Triangle, S);
 
@@ -1026,7 +1034,7 @@ namespace
                     const double Center[3] = {Cell[0] + 0.5, Cell[1] + 0.5, Cell[2] + 0.5};
 
                     const bool bTouches = bSurface ?
-                        BoxTouchesSurface(Center, V, S, Instance) :
+                        BoxTouchesSurface(Center, S, Instance) :
                         BoxTouchesTriangle(Center, V);
 
                     if (bTouches)

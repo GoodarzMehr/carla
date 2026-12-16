@@ -15,7 +15,7 @@ extern "C"
 {
 #endif
 
-#define VOXEL_GPU_API_VERSION 4
+#define VOXEL_GPU_API_VERSION 5
 
 // A key orders the shapes that touch a voxel: a higher priority wins, then
 // the lower label, then the lower instance.
@@ -51,8 +51,10 @@ typedef struct
 // PhysX's rules instead of the triangle test. Its mesh is the triangles of
 // a PhysX heightfield of Rows x Columns samples in sample space: rows along
 // x, heights along y and columns along z, with the triangles of holes left
-// out. ToGrid must scale those axes by positive factors. Thickness is
-// PhysX's, in sample heights.
+// out. PhysX's query vertices follow as triangles of three equal indices,
+// each touching only a voxel that holds it strictly inside. ToGrid must
+// scale those axes by positive factors. Thickness is PhysX's, in sample
+// heights.
 typedef struct
 {
     uint64_t MeshKey;

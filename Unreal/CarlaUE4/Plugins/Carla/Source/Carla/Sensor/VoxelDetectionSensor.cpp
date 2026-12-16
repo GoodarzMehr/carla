@@ -5,6 +5,7 @@
 #include "Carla/Game/CarlaEpisode.h"
 
 #include "Carla/Sensor/VoxelGpuApi.h"
+#include "Carla/Sensor/VoxelHeightField.h"
 #include "Carla/Sensor/VoxelSurfaceRaster.h"
 #include "Carla/Sensor/VoxelDetectionSensor.h"
 #include "Carla/Sensor/VoxelTriangleOverlap.h"
@@ -65,8 +66,10 @@ namespace
         uint64 Instance;
     };
 
+    // A label and instance with their VOXEL_GPU_KEY, which is 0 for none.
     struct FVoxelResult
     {
+        uint32 Key = 0;
         uint8 Label = 0;
         uint16 Instance = 0;
     };
@@ -117,31 +120,41 @@ namespace
         physx::PxGeometryHolder Geometry;
         physx::PxTransform Pose;
         physx::PxBounds3 Bounds;
-        uint8 Label;
-        uint8 Priority;
-        uint16 Instance;
-        bool bInstanced;
+        FVoxelResult Annotation;
 
         // The actor can move or deform, as vehicles and walkers do.
         bool bDynamic;
 
+        // Set when PhysX composes the shape's pose from a local pose or a
+        // center of mass, which its scene queries round differently from
+        // Pose. Valid while the scene read lock is held.
+        const physx::PxShape* QueryShape = nullptr;
+        const physx::PxRigidActor* QueryActor = nullptr;
+
         FVoxelCandidate(
             const physx::PxShape& Shape,
             const physx::PxRigidActor& Actor,
-            uint8 InLabel,
-            uint8 InPriority,
-            uint16 InInstance,
-            bool bInInstanced
+            FVoxelResult InAnnotation
         )
             : Geometry(Shape.getGeometry())
             , Pose(GetQueryPose(Shape, Actor))
             , Bounds(physx::PxGeometryQuery::getWorldBounds(Geometry.any(), Pose))
-            , Label(InLabel)
-            , Priority(InPriority)
-            , Instance(InInstance)
-            , bInstanced(bInInstanced)
+            , Annotation(InAnnotation)
             , bDynamic(Actor.is<physx::PxRigidDynamic>() != nullptr)
         {
+            const physx::PxTransform Identity(physx::PxIdentity);
+
+            const physx::PxRigidDynamic* Dynamic = Actor.is<physx::PxRigidDynamic>();
+
+            if (
+                !(Shape.getLocalPose() == Identity) ||
+                (Dynamic && !(Dynamic->getCMassLocalPose() == Identity))
+            )
+            {
+                QueryShape = &Shape;
+
+                QueryActor = &Actor;
+            }
         }
     };
 
@@ -168,103 +181,6 @@ namespace
 
         return int32(Candidate.Geometry.triangleMesh().triangleMesh->getNbTriangles());
     }
-
-    // Match Engine's private object-query filter using public PhysX data.
-    class FVoxelCandidateCollector final : public physx::PxQueryFilterCallback
-    {
-    public:
-        TArray<FVoxelCandidate, TInlineAllocator<16>> Candidates;
-
-        FVoxelCandidateCollector(
-            const FCollisionQueryParams& InParams,
-            const FCollisionObjectQueryParams& InObjects,
-            const uint8* InPriorities,
-            int32 InNumLabels,
-            uint32 InInstancedLabels,
-            const UCarlaEpisode& InEpisode
-        )
-            : Params(InParams)
-            , Objects(InObjects)
-            , Priorities(InPriorities)
-            , NumLabels(InNumLabels)
-            , InstancedLabels(InInstancedLabels)
-            , Episode(InEpisode)
-        {
-        }
-
-        physx::PxQueryHitType::Enum preFilter(
-            const physx::PxFilterData&,
-            const physx::PxShape* Shape,
-            const physx::PxRigidActor* Actor,
-            physx::PxHitFlags&
-        ) override
-        {
-            const physx::PxFilterData Filter = Shape->getQueryFilterData();
-
-            const uint32 Complexity = Params.bTraceComplex ? EPDF_ComplexCollision : EPDF_SimpleCollision;
-
-            FMaskFilter ShapeMask;
-
-            const ECollisionChannel Channel = GetCollisionChannelAndExtraFilter(Filter.word3, ShapeMask);
-
-            if (
-                !(Filter.word3 & Complexity) ||
-                !(Objects.GetQueryBitfield() & (1u << Channel)) ||
-                (Objects.IgnoreMask & ShapeMask) ||
-                Params.bIgnoreTouches ||
-                Params.GetIgnoredActors().Contains(Filter.word0)
-            )
-                return physx::PxQueryHitType::eNONE;
-
-            if (
-                Params.GetIgnoredComponents().Num() &&
-                Params.GetIgnoredComponents().Contains(Shape->getSimulationFilterData().word2)
-            )
-                return physx::PxQueryHitType::eNONE;
-
-            UPrimitiveComponent* Component = nullptr;
-
-            if (const FBodyInstance* Body = FPhysxUserData::Get<FBodyInstance>(Actor->userData))
-            {
-                Body = FPhysicsInterface::ShapeToOriginalBodyInstance(Body, Shape);
-
-                Component = Body->OwnerComponent.Get();
-            }
-            else if (const FCustomPhysXPayload* Payload = FPhysxUserData::Get<FCustomPhysXPayload>(Shape->userData))
-                Component = Payload->GetOwningComponent().Get();
-
-            if (Component)
-            {
-                const int32 Label = Component->CustomDepthStencilValue;
-
-                if (Label > 0 && Label < NumLabels && Priorities[Label] > 0)
-                {
-                    const bool bInstanced = (InstancedLabels >> Label) & 1;
-
-                    const uint16 Instance = bInstanced ? GetInstance(*Component, Episode) : 0;
-
-                    Candidates.Emplace(*Shape, *Actor, uint8(Label), Priorities[Label], Instance, bInstanced);
-                }
-            }
-
-            // Continue gathering candidates without running narrow-phase
-            // tests.
-            return physx::PxQueryHitType::eNONE;
-        }
-
-        physx::PxQueryHitType::Enum postFilter(const physx::PxFilterData&, const physx::PxQueryHit&) override
-        {
-            return physx::PxQueryHitType::eNONE;
-        }
-
-    private:
-        const FCollisionQueryParams& Params;
-        const FCollisionObjectQueryParams& Objects;
-        const uint8* Priorities;
-        int32 NumLabels;
-        uint32 InstancedLabels;
-        const UCarlaEpisode& Episode;
-    };
 
     // World-space box for PhysX queries.
     struct FQueryBox
@@ -493,15 +409,30 @@ namespace
             return (InstancedLabels >> Label) & 1;
         }
 
+        // The label, instance and key a component gives its shapes. Labels
+        // without a priority give none.
+        FVoxelResult GetAnnotation(const UPrimitiveComponent& Component) const
+        {
+            const int32 Value = Component.CustomDepthStencilValue;
+
+            if (Value <= 0 || Value >= NumLabels || !Priorities[Value])
+                return {};
+
+            const uint8 Label = uint8(Value);
+
+            const uint16 Instance = IsInstanced(Label) ? GetInstance(Component, Episode) : 0;
+
+            return {VOXEL_GPU_KEY(Priorities[Label], Label, Instance), Label, Instance};
+        }
+
         // Label of one voxel from a per-voxel engine query, with its instance
-        // if the label has them; PhysX hit order breaks equal-priority ties.
+        // if the label has them: the hit with the highest key, so the result
+        // does not depend on PhysX's hit order.
         FVoxelResult QueryVoxel(const FVector& WorldPos) const
         {
             TArray<FOverlapResult> Overlaps;
 
             FVoxelResult Result;
-
-            const UPrimitiveComponent* Winner = nullptr;
 
             World->ParallelOverlapMultiByObjectType(
                 Overlaps,
@@ -516,24 +447,107 @@ namespace
             {
                 if (const UPrimitiveComponent* Component = Overlap.Component.Get())
                 {
-                    const int32 CandidateLabel = Component->CustomDepthStencilValue;
+                    const FVoxelResult Hit = GetAnnotation(*Component);
 
-                    const bool bKnown = CandidateLabel >= 0 && CandidateLabel < NumLabels;
-
-                    if (bKnown && Priorities[CandidateLabel] > Priorities[Result.Label])
-                    {
-                        Result.Label = uint8(CandidateLabel);
-
-                        Winner = Component;
-                    }
+                    if (Hit.Key > Result.Key)
+                        Result = Hit;
                 }
             }
 
-            if (Winner && IsInstanced(Result.Label))
-                Result.Instance = GetInstance(*Winner, Episode);
-
             return Result;
         }
+    };
+
+    // Gathers the labeled shapes whose bounds overlap a box, matching
+    // Engine's private object-query filter using public PhysX data.
+    class FVoxelCandidateCollector final : public physx::PxQueryFilterCallback
+    {
+    public:
+        TArray<FVoxelCandidate, TInlineAllocator<16>> Candidates;
+
+        FVoxelCandidateCollector(const FVoxelFrame& InFrame, const FQueryBox& Box)
+            : Frame(InFrame)
+        {
+            TRACE_CPUPROFILER_EVENT_SCOPE(VoxelGatherCandidates);
+
+            // PhysX requires touch storage even though the prefilter returns
+            // eNONE.
+            physx::PxOverlapHit UnusedHit;
+
+            physx::PxOverlapBuffer UnusedHits(&UnusedHit, 1);
+
+            const physx::PxQueryFlags Flags = PhysXInterface::StaticDynamicQueryFlags(Frame.QueryParams);
+
+            const physx::PxQueryFilterData Filter(Flags | physx::PxQueryFlag::ePREFILTER);
+
+            Frame.Scene->overlap(Box.Geometry, Box.Pose, UnusedHits, Filter, this);
+        }
+
+        physx::PxQueryHitType::Enum preFilter(
+            const physx::PxFilterData&,
+            const physx::PxShape* Shape,
+            const physx::PxRigidActor* Actor,
+            physx::PxHitFlags&
+        ) override
+        {
+            const auto& Params = Frame.QueryParams;
+
+            const auto& Objects = Frame.ObjectParams;
+
+            const physx::PxFilterData Filter = Shape->getQueryFilterData();
+
+            const uint32 Complexity = Params.bTraceComplex ? EPDF_ComplexCollision : EPDF_SimpleCollision;
+
+            FMaskFilter ShapeMask;
+
+            const ECollisionChannel Channel = GetCollisionChannelAndExtraFilter(Filter.word3, ShapeMask);
+
+            if (
+                !(Filter.word3 & Complexity) ||
+                !(Objects.GetQueryBitfield() & (1u << Channel)) ||
+                (Objects.IgnoreMask & ShapeMask) ||
+                Params.bIgnoreTouches ||
+                Params.GetIgnoredActors().Contains(Filter.word0)
+            )
+                return physx::PxQueryHitType::eNONE;
+
+            if (
+                Params.GetIgnoredComponents().Num() &&
+                Params.GetIgnoredComponents().Contains(Shape->getSimulationFilterData().word2)
+            )
+                return physx::PxQueryHitType::eNONE;
+
+            UPrimitiveComponent* Component = nullptr;
+
+            if (const FBodyInstance* Body = FPhysxUserData::Get<FBodyInstance>(Actor->userData))
+            {
+                Body = FPhysicsInterface::ShapeToOriginalBodyInstance(Body, Shape);
+
+                Component = Body->OwnerComponent.Get();
+            }
+            else if (const FCustomPhysXPayload* Payload = FPhysxUserData::Get<FCustomPhysXPayload>(Shape->userData))
+                Component = Payload->GetOwningComponent().Get();
+
+            if (Component)
+            {
+                const FVoxelResult Annotation = Frame.GetAnnotation(*Component);
+
+                if (Annotation.Key)
+                    Candidates.Emplace(*Shape, *Actor, Annotation);
+            }
+
+            // Continue gathering candidates without running narrow-phase
+            // tests.
+            return physx::PxQueryHitType::eNONE;
+        }
+
+        physx::PxQueryHitType::Enum postFilter(const physx::PxFilterData&, const physx::PxQueryHit&) override
+        {
+            return physx::PxQueryHitType::eNONE;
+        }
+
+    private:
+        const FVoxelFrame& Frame;
     };
 
     // Phase times and counts summed over tiles, for show_calculation_time.
@@ -542,11 +556,13 @@ namespace
         uint64 ZeroCycles = 0;
         uint64 GatherCycles = 0;
         uint64 CullCycles = 0;
+
+        // Fetching finds the triangle indices; RasterCycles includes reading
+        // and transforming their vertices.
         uint64 FetchCycles = 0;
         uint64 RasterCycles = 0;
         uint64 DeferredCycles = 0;
         uint64 VoxelQueryCycles = 0;
-        uint64 TieCycles = 0;
         uint64 TotalCycles = 0;
         uint64 SlowestCycles = 0;
         uint64 Tiles = 0;
@@ -555,7 +571,6 @@ namespace
         uint64 HeightFieldCandidates = 0;
         uint64 PrimitiveCandidates = 0;
         uint64 Regrowths = 0;
-        uint64 Ties = 0;
         uint64 Instances = 0;
         VoxelSurfaceRaster::FRasterStats Raster;
 
@@ -568,7 +583,6 @@ namespace
             RasterCycles += Other.RasterCycles;
             DeferredCycles += Other.DeferredCycles;
             VoxelQueryCycles += Other.VoxelQueryCycles;
-            TieCycles += Other.TieCycles;
             TotalCycles += Other.TotalCycles;
             SlowestCycles = FMath::Max(SlowestCycles, Other.SlowestCycles);
             Tiles += Other.Tiles;
@@ -577,7 +591,6 @@ namespace
             HeightFieldCandidates += Other.HeightFieldCandidates;
             PrimitiveCandidates += Other.PrimitiveCandidates;
             Regrowths += Other.Regrowths;
-            Ties += Other.Ties;
             Instances += Other.Instances;
 
             Raster.Add(Other.Raster);
@@ -621,21 +634,45 @@ namespace
         return FIntVector(Size[0], Size[1], Size[2]);
     }
 
+    // Passes only the scene-query shape of a candidate, so a scene query
+    // decides its contacts with the pose PhysX composes itself.
+    struct FVoxelShapeFilter final : physx::PxQueryFilterCallback
+    {
+        const FVoxelCandidate& Candidate;
+
+        explicit FVoxelShapeFilter(const FVoxelCandidate& InCandidate)
+            : Candidate(InCandidate)
+        {
+        }
+
+        physx::PxQueryHitType::Enum preFilter(
+            const physx::PxFilterData&,
+            const physx::PxShape* Shape,
+            const physx::PxRigidActor* Actor,
+            physx::PxHitFlags&
+        ) override
+        {
+            const bool bCandidate = Shape == Candidate.QueryShape && Actor == Candidate.QueryActor;
+
+            return bCandidate ? physx::PxQueryHitType::eTOUCH : physx::PxQueryHitType::eNONE;
+        }
+
+        physx::PxQueryHitType::Enum postFilter(const physx::PxFilterData&, const physx::PxQueryHit&) override
+        {
+            return physx::PxQueryHitType::eNONE;
+        }
+    };
+
     // Connects the surface raster to the output labels and to the PhysX
     // queries of the current candidate.
     struct FTileEnv
     {
         const FVoxelFrame& Frame;
-        const VoxelSurfaceRaster::FLabelRules& Rules;
         const VoxelSurfaceRaster::FLattice& Lattice;
         const physx::PxTransform& TileFrame;
         const FIntVector Begin;
         uint8* Labels;
         VoxelSurfaceRaster::FVoxelSet& Deferred;
-        TArray<int64>& Ties;
-        // Instance of every tile voxel that holds a label with instances;
-        // the other voxels are not initialized.
-        uint16* Instances;
         TArray<FVoxelInstance>& Marked;
         const FVoxelCandidate* Candidate;
 
@@ -651,23 +688,7 @@ namespace
 
         bool IsOpen(int32 X, int32 Y, int32 Z) const
         {
-            const uint8 State = Labels[GetFlatIndex(X, Y, Z)];
-
-            if (!Candidate->bInstanced)
-                return !Rules.IsClosed(State, Candidate->Label, Candidate->Priority);
-
-            const auto GetVoxelInstance = [&]()
-            {
-                return Instances[Lattice.GetIndex(X, Y, Z)];
-            };
-
-            return !Rules.IsClosed(
-                State,
-                Candidate->Label,
-                Candidate->Priority,
-                Candidate->Instance,
-                GetVoxelInstance
-            );
+            return Labels[GetFlatIndex(X, Y, Z)] == 0;
         }
 
         bool GetCenter(int32 X, int32 Y, int32 Z, physx::PxVec3& Center) const
@@ -686,14 +707,12 @@ namespace
         {
             const int64 FlatIndex = GetFlatIndex(X, Y, Z);
 
-            if (Rules.Apply(Labels[FlatIndex], Candidate->Label))
-                Ties.Add(FlatIndex);
-            else if (Candidate->bInstanced)
-            {
-                Instances[Lattice.GetIndex(X, Y, Z)] = Candidate->Instance;
+            const FVoxelResult& Annotation = Candidate->Annotation;
 
-                Marked.Add(FVoxelInstance{uint64(FlatIndex), Candidate->Instance});
-            }
+            Labels[FlatIndex] = Annotation.Label;
+
+            if (Frame.IsInstanced(Annotation.Label))
+                Marked.Add(FVoxelInstance{uint64(FlatIndex), Annotation.Instance});
         }
 
         void Defer(int32 X, int32 Y, int32 Z)
@@ -704,6 +723,25 @@ namespace
         bool Overlaps(int32 X, int32 Y, int32 Z) const
         {
             const physx::PxTransform VoxelPose(GetWorldPosition(X, Y, Z), Frame.VoxelQuat);
+
+            // A composed pose can differ from Pose in its last bits, so the
+            // scene decides, with only this shape let through.
+            if (Candidate->QueryShape)
+            {
+                FVoxelShapeFilter Filter(*Candidate);
+
+                physx::PxOverlapBuffer Hit;
+
+                const physx::PxQueryFlags Actors = Candidate->bDynamic ?
+                    physx::PxQueryFlag::eDYNAMIC :
+                    physx::PxQueryFlag::eSTATIC;
+
+                const physx::PxQueryFilterData Query(
+                    Actors | physx::PxQueryFlag::ePREFILTER | physx::PxQueryFlag::eANY_HIT
+                );
+
+                return Frame.Scene->overlap(Frame.VoxelAdapter.GetGeometry(), VoxelPose, Hit, Query, &Filter);
+            }
 
             return physx::PxGeometryQuery::overlap(
                 Frame.VoxelAdapter.GetGeometry(),
@@ -735,7 +773,6 @@ namespace
     template <bool bProfile>
     void ProcessTile(
         const FVoxelFrame& Frame,
-        const VoxelSurfaceRaster::FLabelRules& Rules,
         const FIntVector& TileSize,
         const FIntVector& Tile,
         uint8* Labels,
@@ -782,29 +819,7 @@ namespace
 
         const FQueryBox TileBox = Frame.MakeQueryBox(Begin, End);
 
-        FVoxelCandidateCollector Collector(
-            Frame.QueryParams,
-            Frame.ObjectParams,
-            Frame.Priorities,
-            Frame.NumLabels,
-            Frame.InstancedLabels,
-            Frame.Episode
-        );
-
-        {
-            TRACE_CPUPROFILER_EVENT_SCOPE(VoxelGatherCandidates);
-
-            // PhysX requires touch storage even though the prefilter returns
-            // eNONE.
-            physx::PxOverlapHit UnusedHit;
-            physx::PxOverlapBuffer UnusedHits(&UnusedHit, 1);
-
-            const physx::PxQueryFlags Flags = PhysXInterface::StaticDynamicQueryFlags(Frame.QueryParams);
-
-            const physx::PxQueryFilterData Filter(Flags | physx::PxQueryFlag::ePREFILTER);
-
-            Frame.Scene->overlap(TileBox.Geometry, TileBox.Pose, UnusedHits, Filter, &Collector);
-        }
+        FVoxelCandidateCollector Collector(Frame, TileBox);
 
         Lap(Profile.GatherCycles);
 
@@ -835,11 +850,10 @@ namespace
             );
         });
 
-        // Equal priorities need no order: the same label is closed to itself,
-        // and different labels tie and go to the engine query.
+        // The first overlap wins, matching the GPU's maximum key.
         Collector.Candidates.Sort([](const FVoxelCandidate& A, const FVoxelCandidate& B)
         {
-            return A.Priority > B.Priority;
+            return A.Annotation.Key > B.Annotation.Key;
         });
 
         if (bProfile)
@@ -878,55 +892,27 @@ namespace
 
         const int32 BrickDimensions[3] = {BrickSize.X, BrickSize.Y, BrickSize.Z};
 
-        // Separating axes are only built for triangles that can still change
-        // a label.
-        struct FFetchedTriangle
-        {
-            physx::PxTriangle Triangle;
-            float PositionError;
-        };
-
         TArray<physx::PxU32> Indices;
 
         Indices.SetNumUninitialized(4096);
-
-        TArray<FFetchedTriangle> Triangles;
 
         VoxelSurfaceRaster::FVoxelSet Deferred;
 
         Deferred.Reset(Lattice.GetNumVoxels());
 
-        TArray<int64> Ties;
-
-        // A voxel only reads its instance after a candidate wrote it.
-        TArray<uint16> Instances;
-
-        const bool bInstances = Collector.Candidates.ContainsByPredicate([](const FVoxelCandidate& Candidate)
-        {
-            return Candidate.bInstanced;
-        });
-
-        if (bInstances)
-            Instances.SetNumUninitialized(Lattice.GetNumVoxels());
-
         const int32 FirstInstance = OutInstances.Num();
 
         FTileEnv Env{
             Frame,
-            Rules,
             Lattice,
             TileFrame,
             Begin,
             Labels,
             Deferred,
-            Ties,
-            Instances.GetData(),
             OutInstances,
             nullptr
         };
 
-        // Candidates go in descending priority, so a voxel closes as soon as
-        // no later candidate can change its label.
         for (const FVoxelCandidate& Candidate : Collector.Candidates)
         {
             Env.Candidate = &Candidate;
@@ -934,7 +920,7 @@ namespace
             // Walker meshes favor exact voxel queries above the measured
             // crossover near 5.0 cm; finer grids keep the surface raster.
             const bool bQueryPedestrian =
-                Candidate.Label == uint8(carla::rpc::CityObjectLabel::Pedestrians) &&
+                Candidate.Annotation.Label == uint8(carla::rpc::CityObjectLabel::Pedestrians) &&
                 Candidate.Geometry.getType() == physx::PxGeometryType::eTRIANGLEMESH &&
                 Frame.BoxSize >= 5.0f;
 
@@ -1028,52 +1014,54 @@ namespace
                     ++Profile.Regrowths;
             }
 
-            Triangles.SetNumUninitialized(Count);
-
-            for (physx::PxU32 Index = 0; Index < Count; ++Index)
-            {
-                FFetchedTriangle& Fetched = Triangles[Index];
-
-                if (bHeightField)
-                {
-                    Fetched.PositionError = VoxelTriangleOverlap::FetchTriangle(
-                        Candidate.Geometry.heightField(),
-                        Candidate.Pose,
-                        TileFrame,
-                        MeshToTile,
-                        Indices[Index],
-                        Frame.VoxelHalfExtent,
-                        Fetched.Triangle
-                    );
-                }
-                else
-                {
-                    Fetched.PositionError = VoxelTriangleOverlap::FetchTriangle(
-                        Candidate.Geometry.triangleMesh(),
-                        Candidate.Pose,
-                        TileFrame,
-                        MeshToTile,
-                        Indices[Index],
-                        Frame.VoxelHalfExtent,
-                        Fetched.Triangle
-                    );
-                }
-            }
-
             Lap(Profile.FetchCycles);
 
-            for (const FFetchedTriangle& Fetched : Triangles)
+            // Rasterize every triangle as it is fetched.
+            const auto Rasterize = [&](const auto& Geometry)
             {
-                VoxelSurfaceRaster::RasterizeMeshTriangle<bProfile>(
-                    Fetched.Triangle,
-                    Fetched.PositionError,
+                for (physx::PxU32 Index = 0; Index < Count; ++Index)
+                {
+                    physx::PxTriangle Triangle;
+
+                    const float PositionError = VoxelTriangleOverlap::FetchTriangle(
+                        Geometry,
+                        Candidate.Pose,
+                        TileFrame,
+                        MeshToTile,
+                        Indices[Index],
+                        Frame.VoxelHalfExtent,
+                        Triangle
+                    );
+
+                    VoxelSurfaceRaster::RasterizeMeshTriangle<bProfile>(
+                        Triangle,
+                        PositionError,
+                        Frame.VoxelHalfExtent,
+                        Lattice,
+                        Env,
+                        Profile.Raster,
+                        bHeightField ? &Surface : nullptr
+                    );
+                }
+            };
+
+            if (bHeightField)
+            {
+                const physx::PxHeightFieldGeometry& HeightField = Candidate.Geometry.heightField();
+
+                Rasterize(HeightField);
+
+                VoxelSurfaceRaster::DeferHeightFieldBoundary(
+                    HeightField,
+                    MeshToTile,
+                    CandidateFetchBox.halfExtents,
                     Frame.VoxelHalfExtent,
                     Lattice,
-                    Env,
-                    Profile.Raster,
-                    bHeightField ? &Surface : nullptr
+                    Env
                 );
             }
+            else
+                Rasterize(Candidate.Geometry.triangleMesh());
 
             Lap(Profile.RasterCycles);
 
@@ -1082,35 +1070,8 @@ namespace
             Lap(Profile.DeferredCycles);
         }
 
-        // A tie replaces what the first candidate of its voxel recorded.
-        for (int32 Index = OutInstances.Num() - 1; Index >= FirstInstance; --Index)
-        {
-            if (Labels[OutInstances[Index].Index] & VoxelSurfaceRaster::TieFlag)
-                OutInstances.RemoveAtSwap(Index, 1, false);
-        }
-
-        // Two different labels share the highest priority, or two instances
-        // of one label; the per-voxel query keeps PhysX hit order.
-        for (const int64 FlatIndex : Ties)
-        {
-            const FIntVector Voxel = Frame.GetVoxel(FlatIndex);
-
-            const FVoxelResult Result = Frame.QueryVoxel(Frame.GetWorldPosition(Voxel.X, Voxel.Y, Voxel.Z));
-
-            Labels[FlatIndex] = Result.Label;
-
-            if (Frame.IsInstanced(Result.Label))
-                OutInstances.Add(FVoxelInstance{uint64(FlatIndex), Result.Instance});
-        }
-
         if (bProfile)
-        {
-            Profile.Ties += Ties.Num();
-
             Profile.Instances += OutInstances.Num() - FirstInstance;
-        }
-
-        Lap(Profile.TieCycles);
 
         Finish();
     }
@@ -1133,8 +1094,6 @@ namespace
         const int32 TilesZ = int32(FMath::DivideAndRoundUp<int64>(Frame.GridSizeZ, TileSize.Z));
 
         const int64 TotalTiles = int64(TilesX) * TilesY * TilesZ;
-
-        const VoxelSurfaceRaster::FLabelRules Rules(Frame.Priorities, Frame.NumLabels);
 
         // Tile costs vary a lot, so batches hold a single tile unless tiles
         // are tiny. PhysX read locks share a mutex, so each batch takes one.
@@ -1174,9 +1133,9 @@ namespace
                 const FIntVector Tile(TX, TY, TZ);
 
                 if (bShowCalculationTime)
-                    ProcessTile<true>(Frame, Rules, TileSize, Tile, Labels, OutInstances[Batch], Profile);
+                    ProcessTile<true>(Frame, TileSize, Tile, Labels, OutInstances[Batch], Profile);
                 else
-                    ProcessTile<false>(Frame, Rules, TileSize, Tile, Labels, OutInstances[Batch], Profile);
+                    ProcessTile<false>(Frame, TileSize, Tile, Labels, OutInstances[Batch], Profile);
             }
 
             if (bShowCalculationTime)
@@ -1728,9 +1687,8 @@ namespace
 
     // Label the frame on the GPU without PhysX queries: one scene query
     // gathers the labeled shapes, their geometry goes to the GPU in grid
-    // space, and every overlap is decided there in double precision. Ties
-    // between equal priorities go to the lower label, then the lower
-    // instance, instead of the engine query's hit order.
+    // space, and every overlap is decided there in double precision. Each
+    // voxel keeps the highest key that touches it, as on the CPU.
     bool LabelOnGpu(
         const FVoxelFrame& Frame,
         FVoxelGpuContext* Context,
@@ -1788,27 +1746,7 @@ namespace
 
         physx::PxSceneReadLock SceneLock(*Frame.Scene);
 
-        FVoxelCandidateCollector Collector(
-            Frame.QueryParams,
-            Frame.ObjectParams,
-            Frame.Priorities,
-            Frame.NumLabels,
-            Frame.InstancedLabels,
-            Frame.Episode
-        );
-
-        {
-            physx::PxOverlapHit UnusedHit;
-            physx::PxOverlapBuffer UnusedHits(&UnusedHit, 1);
-
-            const physx::PxQueryFlags Flags = PhysXInterface::StaticDynamicQueryFlags(Frame.QueryParams);
-
-            const physx::PxQueryFilterData Filter(Flags | physx::PxQueryFlag::ePREFILTER);
-
-            const FQueryBox GridBox = Frame.MakeQueryBox(FIntVector(0), GridSize);
-
-            Frame.Scene->overlap(GridBox.Geometry, GridBox.Pose, UnusedHits, Filter, &Collector);
-        }
+        FVoxelCandidateCollector Collector(Frame, Frame.MakeQueryBox(FIntVector(0), GridSize));
 
         Report.Candidates = Collector.Candidates.Num();
 
@@ -1855,7 +1793,8 @@ namespace
         TArray<FVoxelGpuAxis> Axes;
 
         TArray<uint32> Indices;
-        TArray<float> Vertices;
+        std::vector<float> FieldVertices;
+        std::vector<uint32> FieldIndices;
         TSet<uint64> Sent;
 
         // Cache a mesh on the GPU, or refresh the vertices of one that can
@@ -1891,10 +1830,6 @@ namespace
 
         for (const FVoxelCandidate& Candidate : Collector.Candidates)
         {
-            const uint32 InstanceId = Candidate.bInstanced ? Candidate.Instance : 0;
-
-            const uint32 Key = VOXEL_GPU_KEY(Candidate.Priority, Candidate.Label, InstanceId);
-
             const FAffine ShapeToGrid = WorldToGrid * FAffine::FromPose(Candidate.Pose);
 
             switch (Candidate.Geometry.getType())
@@ -1944,7 +1879,7 @@ namespace
                 const FAffine MeshToGrid = ShapeToGrid * FAffine::FromMatrix(Geometry.scale.toMat33());
 
                 Instance.MeshKey = MeshKey;
-                Instance.Key = Key;
+                Instance.Key = Candidate.Annotation.Key;
 
                 FMemory::Memcpy(Instance.ToGrid, MeshToGrid.M, sizeof(Instance.ToGrid));
 
@@ -1971,62 +1906,22 @@ namespace
 
                 if (!Gpu.FindMesh(Context, MeshKey, &CachedVertices, &CachedTriangles))
                 {
-                    // PhysX numbers the two triangles of the cell at a row and
-                    // column 2 * (Row * Columns + Column), so the last row and
-                    // column of samples start no cell.
-                    const uint32 NumRows = HeightField.getNbRows();
-                    const uint32 NumColumns = HeightField.getNbColumns();
-
-                    physx::PxHeightFieldGeometry Samples = Geometry;
-
-                    Samples.rowScale = 1.0f;
-                    Samples.heightScale = 1.0f;
-                    Samples.columnScale = 1.0f;
-
-                    const physx::PxTransform Identity(physx::PxIdentity);
-
-                    Vertices.Reset();
-                    Indices.Reset();
-
-                    for (uint32 Row = 0; Row + 1 < NumRows; ++Row)
+                    if (!VoxelHeightField::BuildMesh(Geometry, FieldVertices, FieldIndices))
                     {
-                        for (uint32 Column = 0; Column + 1 < NumColumns; ++Column)
-                        {
-                            for (uint32 Half = 0; Half < 2; ++Half)
-                            {
-                                const uint32 Index = 2 * (Row * NumColumns + Column) + Half;
+                        OutError = TEXT("use_gpu could not read the samples of a heightfield");
 
-                                const bool bHole = HeightField.getTriangleMaterialIndex(Index) ==
-                                                   physx::PxHeightFieldMaterial::eHOLE;
-
-                                if (bHole)
-                                    continue;
-
-                                physx::PxTriangle Triangle;
-
-                                physx::PxMeshQuery::getTriangle(Samples, Identity, Index, Triangle);
-
-                                for (int Vertex = 0; Vertex < 3; ++Vertex)
-                                {
-                                    Indices.Add(uint32(Vertices.Num() / 3));
-
-                                    Vertices.Add(Triangle.verts[Vertex].x);
-                                    Vertices.Add(Triangle.verts[Vertex].y);
-                                    Vertices.Add(Triangle.verts[Vertex].z);
-                                }
-                            }
-                        }
+                        return false;
                     }
 
-                    if (Indices.Num() == 0)
+                    if (FieldIndices.empty())
                         break;
 
                     const bool bUploaded = Upload(
                         MeshKey,
-                        Vertices.GetData(),
-                        uint32(Vertices.Num() / 3),
-                        Indices.GetData(),
-                        uint32(Indices.Num() / 3)
+                        FieldVertices.data(),
+                        uint32(FieldVertices.size() / 3),
+                        FieldIndices.data(),
+                        uint32(FieldIndices.size() / 3)
                     );
 
                     if (!bUploaded)
@@ -2044,7 +1939,7 @@ namespace
                 FVoxelGpuInstance Instance{};
 
                 Instance.MeshKey = MeshKey;
-                Instance.Key = Key;
+                Instance.Key = Candidate.Annotation.Key;
                 Instance.Flags = VOXEL_GPU_HEIGHTFIELD;
                 Instance.Thickness = double(HeightField.getThickness()) / Geometry.heightScale;
                 Instance.Rows = HeightField.getNbRows();
@@ -2065,7 +1960,7 @@ namespace
                 const FPrecise Center = ShapeToGrid.Apply(FPrecise{0.0, 0.0, 0.0});
 
                 Shape.Type = VOXEL_GPU_SPHERE;
-                Shape.Key = Key;
+                Shape.Key = Candidate.Annotation.Key;
                 Shape.Radius = Candidate.Geometry.sphere().radius / Frame.BoxSize;
 
                 for (int Axis = 0; Axis < 3; ++Axis)
@@ -2098,7 +1993,7 @@ namespace
                 };
 
                 Shape.Type = VOXEL_GPU_CAPSULE;
-                Shape.Key = Key;
+                Shape.Key = Candidate.Annotation.Key;
                 Shape.Radius = Geometry.radius / Frame.BoxSize;
 
                 FPrecise Low;
@@ -2144,7 +2039,7 @@ namespace
 
                 FVoxelGpuShape Shape{};
 
-                Shape.Key = Key;
+                Shape.Key = Candidate.Annotation.Key;
 
                 AddHull(Points, Sides, Sides, GridSize, Shape, Axes);
 
@@ -2201,7 +2096,7 @@ namespace
 
                 FVoxelGpuShape Shape{};
 
-                Shape.Key = Key;
+                Shape.Key = Candidate.Annotation.Key;
 
                 AddHull(Points, Normals, Edges, GridSize, Shape, Axes);
 
@@ -2317,7 +2212,6 @@ namespace
             ", raster=", FPlatformTime::ToMilliseconds64(Profile.RasterCycles),
             ", deferred PhysX=", FPlatformTime::ToMilliseconds64(Profile.DeferredCycles),
             ", voxel PhysX=", FPlatformTime::ToMilliseconds64(Profile.VoxelQueryCycles),
-            ", ties=", FPlatformTime::ToMilliseconds64(Profile.TieCycles),
             ", total=", FPlatformTime::ToMilliseconds64(Profile.TotalCycles),
             ", slowest tile=", FPlatformTime::ToMilliseconds64(Profile.SlowestCycles));
 
@@ -2347,7 +2241,6 @@ namespace
             ", culled bricks=", Raster.CulledBricks,
             ", voxel queries=", Raster.PrimitiveQueries,
             ", voxel hits=", Raster.PrimitiveHits,
-            ", ties=", Profile.Ties,
             ", instances=", Profile.Instances);
     }
 }
@@ -2548,7 +2441,7 @@ void AVoxelDetectionSensor::Set(const FActorDescription &Description)
     UseTraceComplex = GetBool("use_complex_collision", true);
 
     // Voxels are processed in tiles of this size, rounded up to whole
-    // 4 x 4 x 8 bricks.
+    // 4 x 4 x 4 bricks.
     TileX = GetInt("tile_x", 32);
 
     TileY = GetInt("tile_y", 32);
@@ -2578,7 +2471,7 @@ void AVoxelDetectionSensor::Set(const FActorDescription &Description)
     // voxel, and the count is then taken to the nearest whole number.
     const auto GetGridSize = [](float Lower, float Upper, float Size)
     {
-        if (!(Size > 0.0f) || !(Upper > Lower))
+        if (!(Size > 0.0f) || !FMath::IsFinite(Size) || !(Upper > Lower))
             return int64(0);
 
         const double Count = (double(Upper) - double(Lower)) / double(Size);
@@ -2590,7 +2483,9 @@ void AVoxelDetectionSensor::Set(const FActorDescription &Description)
 
         const double Tolerance = FMath::Min(Rounding, 0.5);
 
-        const double Rounded = FMath::CeilToDouble(Count - Tolerance);
+        // Rounding can snap a nearly integral count down, but a positive
+        // interval that survives float conversion always needs a voxel.
+        const double Rounded = Count <= 1.0 ? 1.0 : FMath::CeilToDouble(Count - Tolerance);
 
         return (Rounded > 0.0 && Rounded < double(MAX_int32)) ? int64(Rounded) : int64(0);
     };
@@ -2728,33 +2623,34 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
         }
 
         if (GpuContext)
+            bOnGpu = LabelOnGpu(Frame, GpuContext, Labels, Instances, GpuReport, GpuError);
+
+        // Shipping builds drop UE_LOG, so the start and end of every outage
+        // go to the simulator's output, with the frames it lasted.
+        if (!bOnGpu)
         {
-            TArray<TArray<FVoxelInstance>> GpuInstances;
+            ++GpuFallbackFrames;
 
-            bOnGpu = LabelOnGpu(Frame, GpuContext, Labels, GpuInstances, GpuReport, GpuError);
-
-            if (bOnGpu)
-                Instances = MoveTemp(GpuInstances);
+            if (GpuFallbackFrames == 1)
+            {
+                carla::log_warning(
+                    "VoxelDetectionSensor: use_gpu failed at frame",
+                    FCarlaEngine::GetFrameCounter(),
+                    std::string("(") + TCHAR_TO_UTF8(*GpuError) + "); using the CPU path until it recovers."
+                );
+            }
         }
-
-        // Shipping builds drop UE_LOG, so the reason also goes to the
-        // simulator's output.
-        if (!bOnGpu && !bReportedGpuFailure)
+        else if (GpuFallbackFrames > 0)
         {
-            UE_LOG(
-                LogCarla,
-                Error,
-                TEXT("VoxelDetectionSensor: use_gpu failed (%s); using the CPU path."),
-                *GpuError
-            );
-
             carla::log_warning(
-                "VoxelDetectionSensor: use_gpu failed (",
-                TCHAR_TO_UTF8(*GpuError),
-                "); using the CPU path."
+                "VoxelDetectionSensor: use_gpu recovered at frame",
+                FCarlaEngine::GetFrameCounter(),
+                "after",
+                GpuFallbackFrames,
+                "frames on the CPU path."
             );
 
-            bReportedGpuFailure = true;
+            GpuFallbackFrames = 0;
         }
     }
 

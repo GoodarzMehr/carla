@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cfloat>
+#include <type_traits>
 
 #include <emmintrin.h>
 
@@ -262,7 +263,9 @@ namespace VoxelTriangleOverlap
 
     // Fetch a triangle of a mesh or heightfield in the cache frame.
     // MeshToCache must equal CachePose.transformInv(MeshPose). Returns the
-    // position error of the vertices.
+    // band around the triangle where PhysX may decide a contact otherwise:
+    // the position error of the vertices, and for a heightfield also the
+    // tolerance of its edge test.
     template <typename FGeometry>
     inline float FetchTriangle(
         const FGeometry& Geometry,
@@ -276,13 +279,44 @@ namespace VoxelTriangleOverlap
     {
         physx::PxMeshQuery::getTriangle(Geometry, MeshToCache, Index, Triangle);
 
-        const float Magnitude = 1.0f + MaxAbs(MeshPose.p) + MaxAbs(CachePose.p) +
-            physx::PxMax(MaxAbs(Triangle.verts[0]), physx::PxMax(MaxAbs(Triangle.verts[1]), MaxAbs(Triangle.verts[2]))) +
-            MaxAbs(HalfExtent);
+        const physx::PxVec3* Vertices = Triangle.verts;
 
-        // Cached and PhysX mesh-space transforms round differently. Resolve
-        // contacts within this error band with the original whole-mesh query.
-        return 64.0f * FLT_EPSILON * Magnitude;
+        const float VertexMagnitude = physx::PxMax(
+            MaxAbs(Vertices[0]),
+            physx::PxMax(MaxAbs(Vertices[1]), MaxAbs(Vertices[2]))
+        );
+
+        const float Local = 1.0f + MaxAbs(HalfExtent) + VertexMagnitude;
+
+        const float World = MaxAbs(MeshPose.p) + MaxAbs(CachePose.p);
+
+        // Cached and PhysX mesh-space transforms round differently. Contacts
+        // within this band go to the original whole-mesh query.
+        const float Band = 64.0f * FLT_EPSILON * (Local + World);
+
+        // For a mesh, only converting the poses involves world coordinates,
+        // so they need a smaller factor than the mesh-local operations. The
+        // split band never exceeds the whole one.
+        if (std::is_same<FGeometry, physx::PxTriangleMeshGeometry>::value)
+        {
+            const float Split = FLT_EPSILON * (64.0f * (Local + MaxAbs(MeshToCache.p)) + 8.0f * World);
+
+            return physx::PxMin(Band, Split);
+        }
+
+        // PhysX's heightfield edge test accepts hits up to 1e-4 outside a
+        // triangle in barycentric coordinates. With two weights at -1e-4, a
+        // hit lies up to 2e-4 times the longest edge from the triangle.
+        float LongestSquared = 0.0f;
+
+        for (int Vertex = 0; Vertex < 3; ++Vertex)
+        {
+            const physx::PxVec3 Edge = Vertices[(Vertex + 1) % 3] - Vertices[Vertex];
+
+            LongestSquared = physx::PxMax(LongestSquared, Edge.magnitudeSquared());
+        }
+
+        return Band + 2.0e-4f * physx::PxSqrt(LongestSquared);
     }
 
     // Distance of a box center outside the range of four axes, negative

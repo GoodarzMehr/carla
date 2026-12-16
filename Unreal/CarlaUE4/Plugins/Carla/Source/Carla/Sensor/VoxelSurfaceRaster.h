@@ -27,6 +27,8 @@
 #include <algorithm>
 
 #include <foundation/PxBounds3.h>
+#include <geometry/PxHeightField.h>
+#include <geometry/PxHeightFieldSample.h>
 
 namespace VoxelSurfaceRaster
 {
@@ -210,68 +212,6 @@ namespace VoxelSurfaceRaster
 
         return Lattice;
     }
-
-    // Label state of a voxel: the label in bits 0 to 4, and TieFlag once two
-    // different labels of the highest priority overlap it, or two instances
-    // of one such label.
-    constexpr uint8_t TieFlag = 0x80;
-
-    // Candidates are applied in descending priority, so the label rule does
-    // not depend on their order within a priority.
-    struct FLabelRules
-    {
-        uint8_t Rank[256];
-
-        FLabelRules(const uint8_t* Priorities, int NumLabels)
-        {
-            for (int State = 0; State < 256; ++State)
-            {
-                const int Label = State & 31;
-
-                const int Priority = Label < NumLabels ? Priorities[Label] : 0;
-
-                Rank[State] = uint8_t(2 * Priority + (State >> 7));
-            }
-        }
-
-        // The candidate cannot change the final label of a voxel that holds a
-        // higher priority, its own label or a tie.
-        bool IsClosed(uint8_t State, uint8_t Label, uint8_t Priority) const
-        {
-            return Rank[State] > 2 * Priority || State == Label;
-        }
-
-        // The same for a candidate of a label that tells instances apart: its
-        // label only closes a voxel that holds its own instance. GetInstance
-        // returns the instance of the voxel and only runs for its label.
-        template <typename GetInstanceT>
-        bool IsClosed(
-            uint8_t State,
-            uint8_t Label,
-            uint8_t Priority,
-            uint16_t Instance,
-            const GetInstanceT& GetInstance
-        ) const
-        {
-            return Rank[State] > 2 * Priority || (State == Label && GetInstance() == Instance);
-        }
-
-        // Record an overlap of an open voxel. Returns true when this creates
-        // a tie.
-        bool Apply(uint8_t& State, uint8_t Label) const
-        {
-            if (State == 0)
-            {
-                State = Label;
-
-                return false;
-            }
-
-            State |= TieFlag;
-
-            return true;
-        }
-    };
 
     // Set of tile voxels that remembers insertion order.
     class FVoxelSet
@@ -1274,6 +1214,101 @@ namespace VoxelSurfaceRaster
             RasterizeTriangleBox<bStats>(Prepared, Box, HalfExtent, Lattice, Env, Stats, &SurfaceTriangle);
         else
             RasterizeTriangle<bStats>(Prepared, HalfExtent, Lattice, Env, Stats, &SurfaceTriangle);
+    }
+
+    // With eNO_BOUNDARY_EDGES, PhysX tests a perimeter sample of a
+    // heightfield on its own when its material is not a hole. No cell uses
+    // the materials of the last row and column, so such a sample can count
+    // while every triangle around it is a hole, and the triangle fetch
+    // leaves holes out. Defer the open voxels around the vertices of the
+    // holes in the last row and column of cells that reach the tile, so
+    // PhysX decides them, even when the fetch found no triangle.
+    template <typename FEnv>
+    void DeferHeightFieldBoundary(
+        const physx::PxHeightFieldGeometry& Geometry,
+        const physx::PxTransform& ToTile,
+        const physx::PxVec3& FetchExtent,
+        const physx::PxVec3& HalfExtent,
+        const FLattice& Lattice,
+        FEnv& Env
+    )
+    {
+        const physx::PxHeightField& Field = *Geometry.heightField;
+
+        if (!Field.getFlags().isSet(physx::PxHeightFieldFlag::eNO_BOUNDARY_EDGES))
+            return;
+
+        const uint32_t LastRow = Field.getNbRows() - 1;
+
+        const uint32_t LastColumn = Field.getNbColumns() - 1;
+
+        // The tile's fetch box in heightfield space.
+        const physx::PxBounds3 Bounds = physx::PxBounds3::poseExtent(ToTile.getInverse(), FetchExtent);
+
+        const auto Visit = [&](uint32_t Row, uint32_t Column)
+        {
+            const uint32_t First = 2 * (Row * (LastColumn + 1) + Column);
+
+            for (const uint32_t Face : {First, First + 1})
+            {
+                if (Field.getTriangleMaterialIndex(Face) != physx::PxHeightFieldMaterial::eHOLE)
+                    continue;
+
+                physx::PxTriangle Triangle;
+
+                physx::PxMeshQuery::getTriangle(Geometry, ToTile, Face, Triangle);
+
+                // The voxels whose box may hold a vertex, with the 0.1 cm
+                // margin of the query boxes.
+                for (const physx::PxVec3& Vertex : Triangle.verts)
+                {
+                    FIndexBox Box = Lattice.Full();
+
+                    for (int Axis = 0; Axis < 3; ++Axis)
+                    {
+                        const double Radius = HalfExtent[Axis] + Lattice.Margin + 0.1;
+
+                        Lattice.Clip(
+                            Axis,
+                            Vertex[Axis] - Radius,
+                            Vertex[Axis] + Radius,
+                            Box.Begin[Axis],
+                            Box.End[Axis]
+                        );
+                    }
+
+                    ForEachBoxVoxel(Box, [&](int32_t X, int32_t Y, int32_t Z)
+                    {
+                        if (Env.IsOpen(X, Y, Z))
+                            Env.Defer(X, Y, Z);
+                    });
+                }
+            }
+        };
+
+        if (Bounds.maximum.x >= LastRow * Geometry.rowScale)
+        {
+            for (uint32_t Column = 0; Column < LastColumn; ++Column)
+            {
+                if (
+                    Column * Geometry.columnScale <= Bounds.maximum.z &&
+                    (Column + 1) * Geometry.columnScale >= Bounds.minimum.z
+                )
+                    Visit(LastRow - 1, Column);
+            }
+        }
+
+        if (Bounds.maximum.z >= LastColumn * Geometry.columnScale)
+        {
+            for (uint32_t Row = 0; Row < LastRow; ++Row)
+            {
+                if (
+                    Row * Geometry.rowScale <= Bounds.maximum.x &&
+                    (Row + 1) * Geometry.rowScale >= Bounds.minimum.x
+                )
+                    Visit(Row, LastColumn - 1);
+            }
+        }
     }
 
     // Decide the deferred voxels of the current candidate that are still open

@@ -15,6 +15,7 @@
 //   /tmp/test_voxel_gpu_heightfield
 
 #include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelGpuApi.h"
+#include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelHeightField.h"
 #include "PxPhysicsAPI.h"
 
 #include <cmath>
@@ -85,30 +86,12 @@ static PxHeightField* makeHeightField(int rows, int columns, int roughness, doub
     return result;
 }
 
-// The sensor's extraction: every cell's non-hole triangles in sample space.
 static void uploadSamples(const PxHeightFieldGeometry& geometry, uint64_t key)
 {
-    PxHeightFieldGeometry samples = geometry;
-    samples.rowScale = samples.heightScale = samples.columnScale = 1.0f;
-    const PxHeightField& field = *geometry.heightField;
     std::vector<float> vertices;
     std::vector<uint32_t> indices;
-    for (PxU32 row = 0; row + 1 < field.getNbRows(); ++row)
-        for (PxU32 column = 0; column + 1 < field.getNbColumns(); ++column)
-            for (PxU32 half = 0; half < 2; ++half)
-            {
-                const PxU32 index = 2 * (row * field.getNbColumns() + column) + half;
-                if (field.getTriangleMaterialIndex(index) == PxHeightFieldMaterial::eHOLE)
-                    continue;
-                PxTriangle triangle;
-                PxMeshQuery::getTriangle(samples, PxTransform(PxIdentity), index, triangle);
-                for (int vertex = 0; vertex < 3; ++vertex)
-                {
-                    indices.push_back(uint32_t(vertices.size() / 3));
-                    for (int axis = 0; axis < 3; ++axis)
-                        vertices.push_back(triangle.verts[vertex][axis]);
-                }
-            }
+    if (!VoxelHeightField::BuildMesh(geometry, vertices, indices))
+        throw std::runtime_error("heightfield extraction failed");
     const FVoxelGpuMesh mesh{key, vertices.data(), uint32_t(vertices.size() / 3), indices.data(),
                              uint32_t(indices.size() / 3)};
     if (VoxelGpuUploadMesh(context, &mesh) != 0)
@@ -259,6 +242,41 @@ int main()
     std::mt19937 random(7);
     bool pass = true;
 
+    // A perimeter vertex with no surviving faces still counts. The bottom
+    // of a concave pit is not a query vertex, even inside the voxel.
+    for (bool hole : {true, false})
+    {
+        PxHeightFieldSample samples[9]{};
+        if (hole)
+        {
+            samples[4].materialIndex0 = PxHeightFieldMaterial::eHOLE;
+            samples[4].materialIndex1 = PxHeightFieldMaterial::eHOLE;
+        }
+        else
+        {
+            for (auto& sample : samples)
+                sample.height = 4;
+            samples[4].height = 0;
+        }
+        PxHeightFieldDesc desc;
+        desc.nbRows = desc.nbColumns = 3;
+        desc.samples.data = samples;
+        desc.samples.stride = sizeof(samples[0]);
+        desc.flags = PxHeightFieldFlag::eNO_BOUNDARY_EDGES;
+        desc.thickness = -0.01f;
+        PxHeightField* field = cooking->createHeightField(desc, physics->getPhysicsInsertionCallback());
+        if (!field) return 1;
+        const Shape shape{PxHeightFieldGeometry(field, PxMeshGeometryFlags(), 1, 1, 1), PxTransform(PxIdentity), 10};
+        uploadSamples(shape.geometry, 1);
+        const float low = hole ? 1.75f : .75f;
+        const Grid grid{{1, 1, 1}, .5, PxVec3(low, -.25f, low), 0.0};
+        long occupied = 0;
+        pass &= compare(hole ? "isolated perimeter" : "concave pit", grid, {shape}, {1}, &occupied) == 0 &&
+                occupied == (hole ? 1 : 0);
+        VoxelGpuReleaseMesh(context, 1);
+        field->release();
+    }
+
     // Flat terrain through the middle of voxels aligned with its cells:
     // every box edge meets the surface on a triangle edge or vertex.
     PxHeightField* flat = makeHeightField(7, 7, 0, 0.0, -1.0f, random);
@@ -316,8 +334,7 @@ int main()
 
     // Rough terrain with scattered holes on an aligned grid that reaches
     // past the field. Voxels of half a cell keep heightfield vertices on
-    // voxel faces, where PhysX's vertex test, which the GPU follows only
-    // in part, never applies.
+    // voxel faces, where the strict vertex test never applies.
     {
         PxHeightField* field = makeHeightField(20, 20, 6, 0.1, -1.0f, random);
         const Shape shape{PxHeightFieldGeometry(field, PxMeshGeometryFlags(), 0.25f, 1.0f, 1.0f),
@@ -342,10 +359,8 @@ int main()
     }
 
     // Random poses, grids and holes. Single-precision PhysX and the
-    // double-precision GPU may disagree on near-ties, and next to holes
-    // PhysX tests only the heightfield vertices that are convex or on the
-    // field's edge, which the GPU does not follow, so a few differences are
-    // allowed.
+    // double-precision GPU may disagree on near-ties, so a few differences
+    // are allowed.
     long total = 0, voxels = 0;
     for (int trial = 0; trial < 6; ++trial)
     {
