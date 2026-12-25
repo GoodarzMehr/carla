@@ -12,6 +12,10 @@
 
 #include "Carla/Actor/ActorBlueprintFunctionLibrary.h"
 
+#include <compiler/disable-ue4-macros.h>
+#include "carla/sensor/s11n/VoxelDetectionSerializer.h"
+#include <compiler/enable-ue4-macros.h>
+
 #include "DrawDebugHelpers.h"
 #include "CustomPhysXPayload.h"
 #include "CollisionQueryParams.h"
@@ -22,6 +26,9 @@
 #include "Physics/PhysicsFiltering.h"
 
 #include "PhysicsEngine/BodyInstance.h"
+
+#include "Components/SkeletalMeshComponent.h"
+#include "ProceduralMeshComponent.h"
 
 #include "Engine/World.h"
 #include "Misc/Paths.h"
@@ -44,6 +51,8 @@
 #include <geometry/PxGeometryQuery.h>
 
 #include <extensions/PxShapeExt.h>
+
+#include <emmintrin.h>
 
 #include <array>
 #include <cmath>
@@ -124,6 +133,11 @@ namespace
 
         // The actor can move or deform, as vehicles and walkers do.
         bool bDynamic;
+
+        // UE4 can move the mesh's vertices in place: every frame for the
+        // per-poly collision of a skeletal mesh, such as a walker's, and on
+        // a procedural mesh's section update.
+        bool bDeforms = false;
 
         // Set when PhysX composes the shape's pose from a local pose or a
         // center of mass, which its scene queries round differently from
@@ -533,7 +547,19 @@ namespace
                 const FVoxelResult Annotation = Frame.GetAnnotation(*Component);
 
                 if (Annotation.Key)
-                    Candidates.Emplace(*Shape, *Actor, Annotation);
+                {
+                    FVoxelCandidate& Candidate = Candidates.Emplace_GetRef(*Shape, *Actor, Annotation);
+
+                    // The two callers of UpdateTriMeshVertices, the only
+                    // way UE4 changes a cooked mesh's vertices.
+                    if (Shape->getGeometryType() == physx::PxGeometryType::eTRIANGLEMESH)
+                    {
+                        const USkeletalMeshComponent* Skeletal = Cast<USkeletalMeshComponent>(Component);
+
+                        Candidate.bDeforms = (Skeletal && Skeletal->bEnablePerPolyCollision) ||
+                                             Component->IsA<UProceduralMeshComponent>();
+                    }
+                }
             }
 
             // Continue gathering candidates without running narrow-phase
@@ -1145,6 +1171,98 @@ namespace
         return TotalTiles;
     }
 
+    // Voxels per chunk of PackLabels, a whole number of bitmap words.
+    constexpr int64 PackChunkVoxels = int64(1) << 18;
+
+    // Packs the labels at Labels, one per voxel, the way the sensor sends
+    // them: sets Bitmap and moves the labels of the occupied voxels to the
+    // front of Labels, in voxel order. Returns their number. Chunks are
+    // packed in place in parallel, then moved in order: a chunk's labels
+    // end before the next chunk starts, so no move overwrites labels that
+    // are still to move.
+    int64 PackLabels(uint8* Labels, int64 TotalVoxels, uint64_t* Bitmap)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(VoxelPackLabels);
+
+        const int32 NumChunks = int32(FMath::DivideAndRoundUp(TotalVoxels, PackChunkVoxels));
+
+        TArray<int64> Counts;
+
+        Counts.SetNumZeroed(NumChunks);
+
+        ParallelFor(NumChunks, [&](int32 Chunk)
+        {
+            const int64 Begin = Chunk * PackChunkVoxels;
+            const int64 End = FMath::Min(TotalVoxels, Begin + PackChunkVoxels);
+
+            const __m128i Zero = _mm_setzero_si128();
+
+            // Never past the voxel being read, so a label is read before
+            // anything is written over it.
+            uint8* Out = Labels + Begin;
+
+            for (int64 First = Begin; First < End; First += 64)
+            {
+                uint64 Bits = 0;
+
+                if (First + 64 <= End)
+                {
+                    for (int32 Part = 0; Part < 4; ++Part)
+                    {
+                        const __m128i Value = _mm_loadu_si128(
+                            reinterpret_cast<const __m128i*>(Labels + First + 16 * Part)
+                        );
+
+                        const uint32 Empty = uint32(_mm_movemask_epi8(_mm_cmpeq_epi8(Value, Zero)));
+
+                        Bits |= uint64(~Empty & 0xFFFFu) << (16 * Part);
+                    }
+                }
+                else
+                {
+                    for (int64 Voxel = First; Voxel < End; ++Voxel)
+                        Bits |= uint64(Labels[Voxel] != 0) << (Voxel - First);
+                }
+
+                Bitmap[First / 64] = Bits;
+
+                for (; Bits != 0; Bits &= Bits - 1)
+                    *Out++ = Labels[First + int64(FMath::CountTrailingZeros64(Bits))];
+            }
+
+            Counts[Chunk] = Out - (Labels + Begin);
+        });
+
+        int64 NumOccupied = 0;
+
+        for (int32 Chunk = 0; Chunk < NumChunks; ++Chunk)
+        {
+            if (NumOccupied != Chunk * PackChunkVoxels)
+                FMemory::Memmove(Labels + NumOccupied, Labels + Chunk * PackChunkVoxels, Counts[Chunk]);
+
+            NumOccupied += Counts[Chunk];
+        }
+
+        return NumOccupied;
+    }
+
+    // One label per voxel of a packed grid, for the oracle and the debug
+    // boxes.
+    void ExpandLabels(const uint64_t* Bitmap, const uint8* Packed, int64 TotalVoxels, TArray64<uint8>& OutLabels)
+    {
+        OutLabels.SetNumZeroed(TotalVoxels);
+
+        uint8* Labels = OutLabels.GetData();
+
+        int64 Next = 0;
+
+        for (int64 Word = 0; Word < (TotalVoxels + 63) / 64; ++Word)
+        {
+            for (uint64 Bits = Bitmap[Word]; Bits != 0; Bits &= Bits - 1)
+                Labels[64 * Word + int64(FMath::CountTrailingZeros64(Bits))] = Packed[Next++];
+        }
+    }
+
     // Compare every Stride-th voxel, from Offset on, with the per-voxel
     // engine query. The caller rotates the offset with its own count of
     // checks, so Stride frames of one sensor cover the grid whatever its
@@ -1688,11 +1806,14 @@ namespace
     // Label the frame on the GPU without PhysX queries: one scene query
     // gathers the labeled shapes, their geometry goes to the GPU in grid
     // space, and every overlap is decided there in double precision. Each
-    // voxel keeps the highest key that touches it, as on the CPU.
+    // voxel keeps the highest key that touches it, as on the CPU. The
+    // labels come back packed, into Bitmap and Packed.
     bool LabelOnGpu(
         const FVoxelFrame& Frame,
         FVoxelGpuContext* Context,
-        uint8* Labels,
+        uint64_t* Bitmap,
+        uint8* Packed,
+        int64& OutNumOccupied,
         TArray<TArray<FVoxelInstance>>& OutInstances,
         FVoxelGpuReport& Report,
         FString& OutError
@@ -1744,7 +1865,10 @@ namespace
             WorldToGrid.M[4 * Row + 3] = (Translation - Frame.Origin[Row]) / Frame.BoxSize;
         }
 
-        physx::PxSceneReadLock SceneLock(*Frame.Scene);
+        // Held while the geometry is read; the GPU works from its own copy.
+        TOptional<physx::PxSceneReadLock> SceneLock;
+
+        SceneLock.Emplace(*Frame.Scene);
 
         FVoxelCandidateCollector Collector(Frame, Frame.MakeQueryBox(FIntVector(0), GridSize));
 
@@ -1868,7 +1992,7 @@ namespace
                     if (!Upload(MeshKey, MeshVertices, NumVertices, Indices.GetData(), NumTriangles))
                         return false;
                 }
-                else if (Candidate.bDynamic && !Sent.Contains(MeshKey))
+                else if (Candidate.bDeforms && !Sent.Contains(MeshKey))
                 {
                     if (!Upload(MeshKey, MeshVertices, NumVertices, nullptr, NumTriangles))
                         return false;
@@ -2112,9 +2236,13 @@ namespace
             }
         }
 
+        SceneLock.Reset();
+
         const double Built = FPlatformTime::Seconds();
 
         const FVoxelGpuGrid Grid{{Frame.GridSizeX, Frame.GridSizeY, Frame.GridSizeZ}, Frame.InstancedLabels};
+
+        uint64_t NumOccupied = 0;
 
         const int32 Status = Gpu.Run(
             Context,
@@ -2125,7 +2253,9 @@ namespace
             uint32(Shapes.Num()),
             Axes.GetData(),
             uint32(Axes.Num()),
-            Labels,
+            Bitmap,
+            Packed,
+            &NumOccupied,
             &Report.Stats
         );
 
@@ -2135,6 +2265,8 @@ namespace
 
             return false;
         }
+
+        OutNumOccupied = int64(NumOccupied);
 
         const FVoxelGpuPair* Pairs = nullptr;
         uint64_t NumPairs = 0;
@@ -2551,21 +2683,31 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
 
     const int64 TotalVoxels = int64(GridSizeX) * GridSizeY * GridSizeZ;
 
-    // Labels go straight into a pooled stream buffer, with room after them
-    // for the voxels that have an instance. The pool keeps one or two
-    // allocations of this size per sensor.
+    using FSerializer = carla::sensor::s11n::VoxelDetectionSerializer;
+
+    // The payload is built in a pooled stream buffer: the header, the
+    // bitmap of occupied voxels, their labels, then the voxels that have an
+    // instance. It has room for a label per voxel, which the CPU path
+    // writes and then packs in place. The pool keeps one or two allocations
+    // of this size per sensor.
     auto DataStream = GetDataStream(*this);
 
     carla::Buffer Voxels = DataStream.PopBufferFromPool();
 
-    const auto GetBufferSize = [&](int64 NumInstances)
+    const int64 LabelsOffset = int64(FSerializer::GetLabelsOffset(uint64(TotalVoxels)));
+
+    const auto GetBufferSize = [&](int64 NumLabels, int64 NumInstances)
     {
-        return carla::Buffer::size_type(TotalVoxels + NumInstances * sizeof(FVoxelInstance));
+        return carla::Buffer::size_type(LabelsOffset + NumLabels + NumInstances * sizeof(FVoxelInstance));
     };
 
-    Voxels.reset(GetBufferSize(InstanceIds ? InstanceReserve : 0));
+    Voxels.reset(GetBufferSize(TotalVoxels, InstanceIds ? InstanceReserve : 0));
 
-    uint8* Labels = Voxels.data();
+    uint64_t* Bitmap = reinterpret_cast<uint64_t*>(Voxels.data() + FSerializer::GetBitmapOffset());
+
+    uint8* Labels = Voxels.data() + LabelsOffset;
+
+    int64 NumOccupied = 0;
 
     // Set up collision query.
     FCollisionQueryParams QueryParams(FName(TEXT("VoxelTrace")), true, this);
@@ -2623,7 +2765,7 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
         }
 
         if (GpuContext)
-            bOnGpu = LabelOnGpu(Frame, GpuContext, Labels, Instances, GpuReport, GpuError);
+            bOnGpu = LabelOnGpu(Frame, GpuContext, Bitmap, Labels, NumOccupied, Instances, GpuReport, GpuError);
 
         // Shipping builds drop UE_LOG, so the start and end of every outage
         // go to the simulator's output, with the frames it lasted.
@@ -2676,65 +2818,64 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
 
     const double ParallelEnd = FPlatformTime::Seconds();
 
-    int64 NumInstances = 0;
+    // The oracle and the debug boxes read a label per voxel: the CPU path's
+    // before they are packed, the GPU path's expanded again.
+    TArray64<uint8> Expanded;
 
-    for (const TArray<FVoxelInstance>& Batch : Instances)
+    const uint8* Dense = Labels;
+
+    if (bOnGpu && (OracleStride > 0 || DrawDebug))
     {
-        NumInstances += Batch.Num();
+        ExpandLabels(Bitmap, Labels, TotalVoxels, Expanded);
+
+        Dense = Expanded.GetData();
     }
 
-    // A frame that outgrows the reserve moves to a larger buffer, which the
-    // pool then keeps.
-    if (NumInstances > InstanceReserve)
-    {
-        InstanceReserve = 2 * NumInstances;
-
-        carla::Buffer Larger = DataStream.PopBufferFromPool();
-
-        Larger.reset(GetBufferSize(InstanceReserve));
-
-        FMemory::Memcpy(Larger.data(), Labels, TotalVoxels);
-
-        Voxels = std::move(Larger);
-
-        Labels = Voxels.data();
-    }
-
-    Voxels.reset(GetBufferSize(NumInstances));
-
-    uint8* Tail = Labels + TotalVoxels;
-
-    for (const TArray<FVoxelInstance>& Batch : Instances)
-    {
-        const int64 Size = int64(Batch.Num()) * sizeof(FVoxelInstance);
-
-        FMemory::Memcpy(Tail, Batch.GetData(), Size);
-
-        Tail += Size;
-    }
-
-    const double InstanceEnd = FPlatformTime::Seconds();
+    const double ExpandEnd = FPlatformTime::Seconds();
 
     if (OracleStride > 0)
     {
-        CheckAgainstOracle(Frame, Labels, Instances, OracleStride, OracleOffset);
+        CheckAgainstOracle(Frame, Dense, Instances, OracleStride, OracleOffset);
 
         OracleOffset = (OracleOffset + 1) % OracleStride;
     }
 
     const double OracleEnd = FPlatformTime::Seconds();
 
-    // Debug visualization.
+    // Debug visualization, of the first MaxDebugBoxes occupied voxels: the
+    // line batcher grows by every box, so a large grid would stall the game
+    // thread and exhaust memory.
     if (DrawDebug)
     {
+        constexpr int64 MaxDebugBoxes = 100000;
+
         const FQuat ActorQuat = GetActorQuat();
+
+        int64 NumBoxes = 0;
 
         for (int64 FlatIndex = 0; FlatIndex < TotalVoxels; ++FlatIndex)
         {
-            const uint8 Label = Labels[FlatIndex];
+            const uint8 Label = Dense[FlatIndex];
 
             if (Label > 0)
             {
+                if (NumBoxes++ == MaxDebugBoxes)
+                {
+                    if (!bReportedDebugCap)
+                    {
+                        UE_LOG(
+                            LogCarla,
+                            Warning,
+                            TEXT("VoxelDetectionSensor: draw_debug draws the first %lld occupied voxels only."),
+                            MaxDebugBoxes
+                        );
+
+                        bReportedDebugCap = true;
+                    }
+
+                    break;
+                }
+
                 const FIntVector Voxel = Frame.GetVoxel(FlatIndex);
 
                 FVector Pos = Frame.GetWorldPosition(Voxel.X, Voxel.Y, Voxel.Z);
@@ -2756,6 +2897,60 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
         }
     }
 
+    const double DebugEnd = FPlatformTime::Seconds();
+
+    if (!bOnGpu)
+        NumOccupied = PackLabels(Labels, TotalVoxels, Bitmap);
+
+    const double PackEnd = FPlatformTime::Seconds();
+
+    int64 NumInstances = 0;
+
+    for (const TArray<FVoxelInstance>& Batch : Instances)
+    {
+        NumInstances += Batch.Num();
+    }
+
+    // A frame that outgrows the reserve moves to a larger buffer, which the
+    // pool then keeps.
+    if (NumInstances > InstanceReserve)
+    {
+        InstanceReserve = 2 * NumInstances;
+
+        carla::Buffer Larger = DataStream.PopBufferFromPool();
+
+        Larger.reset(GetBufferSize(TotalVoxels, InstanceReserve));
+
+        FMemory::Memcpy(Larger.data(), Voxels.data(), LabelsOffset + NumOccupied);
+
+        Voxels = std::move(Larger);
+    }
+
+    Voxels.reset(GetBufferSize(NumOccupied, NumInstances));
+
+    uint8* Tail = Voxels.data() + LabelsOffset + NumOccupied;
+
+    for (const TArray<FVoxelInstance>& Batch : Instances)
+    {
+        const int64 Size = int64(Batch.Num()) * sizeof(FVoxelInstance);
+
+        FMemory::Memcpy(Tail, Batch.GetData(), Size);
+
+        Tail += Size;
+    }
+
+    FSerializer::Header Header{};
+
+    Header.magic = FSerializer::magic;
+    Header.version = FSerializer::version;
+    Header.size_x = uint32(GridSizeX);
+    Header.size_y = uint32(GridSizeY);
+    Header.size_z = uint32(GridSizeZ);
+    Header.num_occupied = uint64(NumOccupied);
+    Header.num_pairs = uint64(NumInstances);
+
+    FMemory::Memcpy(Voxels.data(), &Header, sizeof(Header));
+
     const double SendStart = FPlatformTime::Seconds();
 
     // Send data. This is what SerializeAndSend does after serializing,
@@ -2771,9 +2966,11 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
 
         carla::log_warning("Voxel wall time (ms): setup=", 1000.0 * (ParallelStart - StartTime),
             ", labeling=", 1000.0 * (ParallelEnd - ParallelStart),
-            ", instances=", 1000.0 * (InstanceEnd - ParallelEnd),
-            ", oracle=", 1000.0 * (OracleEnd - InstanceEnd),
-            ", debug=", 1000.0 * (SendStart - OracleEnd),
+            ", expand=", 1000.0 * (ExpandEnd - ParallelEnd),
+            ", oracle=", 1000.0 * (OracleEnd - ExpandEnd),
+            ", debug=", 1000.0 * (DebugEnd - OracleEnd),
+            ", pack=", 1000.0 * (PackEnd - DebugEnd),
+            ", instances=", 1000.0 * (SendStart - PackEnd),
             ", send=", 1000.0 * (EndTime - SendStart));
 
         LogGpuReport(GpuReport);
@@ -2785,9 +2982,11 @@ void AVoxelDetectionSensor::PostPhysTick(UWorld *World, ELevelTick TickType, flo
 
         carla::log_warning("Voxel wall time (ms): setup=", 1000.0 * (ParallelStart - StartTime),
             ", parallel=", 1000.0 * (ParallelEnd - ParallelStart),
-            ", instances=", 1000.0 * (InstanceEnd - ParallelEnd),
-            ", oracle=", 1000.0 * (OracleEnd - InstanceEnd),
-            ", debug=", 1000.0 * (SendStart - OracleEnd),
+            ", expand=", 1000.0 * (ExpandEnd - ParallelEnd),
+            ", oracle=", 1000.0 * (OracleEnd - ExpandEnd),
+            ", debug=", 1000.0 * (DebugEnd - OracleEnd),
+            ", pack=", 1000.0 * (PackEnd - DebugEnd),
+            ", instances=", 1000.0 * (SendStart - PackEnd),
             ", send=", 1000.0 * (EndTime - SendStart));
 
         LogProfile(Profiles, TotalTiles);

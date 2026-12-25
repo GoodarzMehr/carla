@@ -15,7 +15,7 @@ extern "C"
 {
 #endif
 
-#define VOXEL_GPU_API_VERSION 5
+#define VOXEL_GPU_API_VERSION 6
 
 // A key orders the shapes that touch a voxel: a higher priority wins, then
 // the lower label, then the lower instance.
@@ -139,8 +139,12 @@ int32_t VoxelGpuUploadMesh(FVoxelGpuContext* Context, const FVoxelGpuMesh* Mesh)
 // from is released and its key may come back for a different mesh.
 void VoxelGpuReleaseMesh(FVoxelGpuContext* Context, uint64_t Key);
 
-// Labels the grid into Labels, one byte per voxel, in slabs along X when it
-// does not fit the GPU at once. Returns 0 on success.
+// Labels the grid, in slabs along X when it does not fit the GPU at once,
+// packed as the sensor sends it: Bitmap gets one bit per voxel, bit B of
+// word W set when voxel 64 * W + B is occupied, and Labels the label of
+// every occupied voxel in voxel order, NumOccupied of them. Bitmap holds
+// (voxels + 63) / 64 words and Labels one byte per voxel. Returns 0 on
+// success.
 int32_t VoxelGpuRun(
     FVoxelGpuContext* Context,
     const FVoxelGpuGrid* Grid,
@@ -150,11 +154,14 @@ int32_t VoxelGpuRun(
     uint32_t NumShapes,
     const FVoxelGpuAxis* Axes,
     uint32_t NumAxes,
+    uint64_t* Bitmap,
     uint8_t* Labels,
+    uint64_t* NumOccupied,
     FVoxelGpuStats* Stats
 );
 
-// The voxels with an instance from the last run, valid until the next one.
+// The voxels with an instance from the last run, in voxel order, valid until
+// the next one.
 int32_t VoxelGpuGetPairs(FVoxelGpuContext* Context, const FVoxelGpuPair** Pairs, uint64_t* NumPairs);
 
 #ifdef __cplusplus

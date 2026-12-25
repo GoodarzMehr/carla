@@ -125,6 +125,7 @@ private:
     bool ShowCalculationTime = false;
     bool UseTraceComplex = true;
     bool bReportedUnsupported = false;
+    bool bReportedDebugCap = false;
 
     // Send the voxels of labels with instances after the labels, each with
     // the identifier the instance segmentation camera gives its actor.

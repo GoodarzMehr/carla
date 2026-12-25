@@ -18,6 +18,54 @@
 #include <set>
 #include <vector>
 
+// Runs the GPU labeling and expands its packed output to one label per
+// voxel. Returns false with the library's error on failure.
+static bool RunDense(
+    FVoxelGpuContext* Context,
+    const FVoxelGpuGrid& Grid,
+    const FVoxelGpuInstance* Instances,
+    uint32_t NumInstances,
+    const FVoxelGpuShape* Shapes,
+    uint32_t NumShapes,
+    const FVoxelGpuAxis* Axes,
+    uint32_t NumAxes,
+    std::vector<uint8_t>& Labels,
+    FVoxelGpuStats& Stats
+)
+{
+    const uint64_t NumVoxels = uint64_t(Grid.Size[0]) * Grid.Size[1] * Grid.Size[2];
+    // Filled with garbage, as a reused stream buffer is.
+    std::vector<uint64_t> Bitmap((NumVoxels + 63) / 64, 0xA5A5A5A5A5A5A5A5ull);
+    std::vector<uint8_t> Packed(std::max<uint64_t>(NumVoxels, 1), 0xEE);
+    uint64_t NumOccupied = ~0ull;
+    if (VoxelGpuRun(Context, &Grid, Instances, NumInstances, Shapes, NumShapes, Axes, NumAxes, Bitmap.data(),
+                    Packed.data(), &NumOccupied, &Stats) != 0)
+        return false;
+    Labels.assign(NumVoxels, 0);
+    uint64_t Next = 0;
+    for (uint64_t Voxel = 0; Voxel < NumVoxels; ++Voxel)
+        if ((Bitmap[Voxel / 64] >> (Voxel % 64)) & 1)
+            Labels[Voxel] = Packed[Next++];
+    if (NumVoxels % 64 != 0 && (Bitmap.back() >> (NumVoxels % 64)) != 0)
+        std::printf("FAIL: bitmap bits past the grid\n");
+    if (Next != NumOccupied)
+        std::printf("FAIL: %llu occupied bits, %llu labels\n", (unsigned long long)Next,
+                    (unsigned long long)NumOccupied);
+    for (uint64_t Index = 0; Index < Next; ++Index)
+        if (Packed[Index] == 0)
+            std::printf("FAIL: packed label %llu is 0\n", (unsigned long long)Index);
+    const FVoxelGpuPair* Pairs = nullptr;
+    uint64_t NumPairs = 0;
+    VoxelGpuGetPairs(Context, &Pairs, &NumPairs);
+    for (uint64_t Index = 1; Index < NumPairs; ++Index)
+        if (!(Pairs[Index - 1].Index < Pairs[Index].Index))
+        {
+            std::printf("FAIL: pairs out of voxel order at %llu\n", (unsigned long long)Index);
+            break;
+        }
+    return Next == NumOccupied;
+}
+
 using Vec = std::array<double, 3>;
 
 static Vec Sub(const Vec& A, const Vec& B) { return {A[0] - B[0], A[1] - B[1], A[2] - B[2]}; }
@@ -304,11 +352,11 @@ int main()
     }
 
     // GPU.
-    std::vector<uint8_t> Labels(NumVoxels, 0xEE);
+    std::vector<uint8_t> Labels;
     FVoxelGpuGrid Grid{{Size[0], Size[1], Size[2]}, Instanced};
     FVoxelGpuStats Stats;
-    if (VoxelGpuRun(Context, &Grid, Instances.data(), uint32_t(Instances.size()), Shapes.data(), uint32_t(Shapes.size()),
-                    Axes.data(), uint32_t(Axes.size()), Labels.data(), &Stats) != 0)
+    if (!RunDense(Context, Grid, Instances.data(), uint32_t(Instances.size()), Shapes.data(), uint32_t(Shapes.size()),
+                  Axes.data(), uint32_t(Axes.size()), Labels, Stats))
     {
         std::printf("run failed: %s\n", VoxelGpuError(Context));
         return 1;

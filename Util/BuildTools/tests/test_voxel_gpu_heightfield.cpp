@@ -18,6 +18,7 @@
 #include "../../../Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/VoxelHeightField.h"
 #include "PxPhysicsAPI.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -182,6 +183,54 @@ static FVoxelGpuInstance makeInstance(const Grid& grid, const Shape& shape, uint
     return instance;
 }
 
+// Runs the GPU labeling and expands its packed output to one label per
+// voxel. Returns false with the library's error on failure.
+static bool RunDense(
+    FVoxelGpuContext* Context,
+    const FVoxelGpuGrid& Grid,
+    const FVoxelGpuInstance* Instances,
+    uint32_t NumInstances,
+    const FVoxelGpuShape* Shapes,
+    uint32_t NumShapes,
+    const FVoxelGpuAxis* Axes,
+    uint32_t NumAxes,
+    std::vector<uint8_t>& Labels,
+    FVoxelGpuStats& Stats
+)
+{
+    const uint64_t NumVoxels = uint64_t(Grid.Size[0]) * Grid.Size[1] * Grid.Size[2];
+    // Filled with garbage, as a reused stream buffer is.
+    std::vector<uint64_t> Bitmap((NumVoxels + 63) / 64, 0xA5A5A5A5A5A5A5A5ull);
+    std::vector<uint8_t> Packed(std::max<uint64_t>(NumVoxels, 1), 0xEE);
+    uint64_t NumOccupied = ~0ull;
+    if (VoxelGpuRun(Context, &Grid, Instances, NumInstances, Shapes, NumShapes, Axes, NumAxes, Bitmap.data(),
+                    Packed.data(), &NumOccupied, &Stats) != 0)
+        return false;
+    Labels.assign(NumVoxels, 0);
+    uint64_t Next = 0;
+    for (uint64_t Voxel = 0; Voxel < NumVoxels; ++Voxel)
+        if ((Bitmap[Voxel / 64] >> (Voxel % 64)) & 1)
+            Labels[Voxel] = Packed[Next++];
+    if (NumVoxels % 64 != 0 && (Bitmap.back() >> (NumVoxels % 64)) != 0)
+        std::printf("FAIL: bitmap bits past the grid\n");
+    if (Next != NumOccupied)
+        std::printf("FAIL: %llu occupied bits, %llu labels\n", (unsigned long long)Next,
+                    (unsigned long long)NumOccupied);
+    for (uint64_t Index = 0; Index < Next; ++Index)
+        if (Packed[Index] == 0)
+            std::printf("FAIL: packed label %llu is 0\n", (unsigned long long)Index);
+    const FVoxelGpuPair* Pairs = nullptr;
+    uint64_t NumPairs = 0;
+    VoxelGpuGetPairs(Context, &Pairs, &NumPairs);
+    for (uint64_t Index = 1; Index < NumPairs; ++Index)
+        if (!(Pairs[Index - 1].Index < Pairs[Index].Index))
+        {
+            std::printf("FAIL: pairs out of voxel order at %llu\n", (unsigned long long)Index);
+            break;
+        }
+    return Next == NumOccupied;
+}
+
 // Labels the grid on the GPU and with PhysX, where the lower label wins a
 // voxel both shapes touch, and returns the number of voxels that differ.
 static long compare(const char* name, const Grid& grid, const std::vector<Shape>& shapes,
@@ -191,10 +240,10 @@ static long compare(const char* name, const Grid& grid, const std::vector<Shape>
     for (size_t index = 0; index < shapes.size(); ++index)
         instances.push_back(makeInstance(grid, shapes[index], keys[index]));
     const FVoxelGpuGrid gpuGrid{{grid.size[0], grid.size[1], grid.size[2]}, 0};
-    std::vector<uint8_t> labels(size_t(grid.size[0]) * grid.size[1] * grid.size[2], 0xEE);
+    std::vector<uint8_t> labels;
     FVoxelGpuStats stats{};
-    if (VoxelGpuRun(context, &gpuGrid, instances.data(), uint32_t(instances.size()), nullptr, 0, nullptr, 0,
-                    labels.data(), &stats) != 0)
+    if (!RunDense(context, gpuGrid, instances.data(), uint32_t(instances.size()), nullptr, 0, nullptr, 0, labels,
+                  stats))
         throw std::runtime_error(VoxelGpuError(context));
     const PxBoxGeometry box(PxReal(grid.boxSize / 2), PxReal(grid.boxSize / 2), PxReal(grid.boxSize / 2));
     long mismatches = 0, hits = 0;

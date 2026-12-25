@@ -9,7 +9,7 @@
 // each column tests its one to three voxels in double precision, and an
 // atomic maximum on a 32-bit key keeps the winning label per voxel. Most
 // voxels are empty, so a slab comes back as a bitmap of its occupied voxels
-// and their labels, which the host expands into the sensor's buffer.
+// and their labels, the form the sensor sends.
 
 #include "../Carla/Sensor/VoxelGpuApi.h"
 
@@ -18,10 +18,7 @@
 #include <cub/device/device_select.cuh>
 #include <thrust/iterator/counting_iterator.h>
 
-#include <emmintrin.h>
-
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,7 +26,6 @@
 #include <cfloat>
 #include <cstring>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -79,42 +75,6 @@ namespace
         {
             if (Data)
                 cudaFree(Data);
-
-            Data = nullptr;
-            Capacity = 0;
-        }
-    };
-
-    // Page-locked host memory, which the GPU copies to at full speed.
-    template <typename T>
-    struct FHostArray
-    {
-        T* Data = nullptr;
-        size_t Capacity = 0;
-
-        cudaError_t Reserve(size_t Count)
-        {
-            if (Count <= Capacity)
-                return cudaSuccess;
-
-            const size_t NewCapacity = std::max(Count, Capacity + Capacity / 2);
-
-            Free();
-
-            const cudaError_t Status = cudaMallocHost(&Data, NewCapacity * sizeof(T));
-
-            if (Status == cudaSuccess)
-                Capacity = NewCapacity;
-            else
-                Data = nullptr;
-
-            return Status;
-        }
-
-        void Free()
-        {
-            if (Data)
-                cudaFreeHost(Data);
 
             Data = nullptr;
             Capacity = 0;
@@ -197,7 +157,7 @@ namespace
     // Whether the unit voxel around Center and the triangle share a point:
     // the 13-axis test. A zero-length axis separates nothing, so a triangle
     // of zero area is tested as the segment or point it is.
-    __device__ bool BoxTouchesTriangle(const double* Center, const double (*V)[3])
+    __device__ __noinline__ bool BoxTouchesTriangle(const double* Center, const double (*V)[3])
     {
         double P[3][3];
 
@@ -410,7 +370,7 @@ namespace
     // edge hitting the triangle. PhysX has no face test, and neither has
     // this. Its third rule, a query vertex inside the box, applies to the
     // vertices uploaded on their own, so a concave vertex never counts.
-    __device__ bool BoxTouchesSurface(
+    __device__ __noinline__ bool BoxTouchesSurface(
         const double* Center,
         const double (*S)[3],
         const FInstanceGpu& Instance
@@ -539,34 +499,92 @@ namespace
 
         if (Shape.Type == VOXEL_GPU_CAPSULE)
         {
-            // The squared distance to the box is convex along the segment,
-            // so a ternary search finds its minimum.
-            const auto Distance = [&](double T)
+            // The squared distance to the box along the segment is a convex
+            // piecewise quadratic; its minimum lies at a breakpoint, where a
+            // coordinate crosses a box face, or at the stationary point of
+            // the quadratic between two breakpoints.
+            double P0[3];
+            double D[3];
+
+            for (int Axis = 0; Axis < 3; ++Axis)
             {
-                const double Point[3] = {
-                    Shape.Points[0][0] + T * (Shape.Points[1][0] - Shape.Points[0][0]),
-                    Shape.Points[0][1] + T * (Shape.Points[1][1] - Shape.Points[0][1]),
-                    Shape.Points[0][2] + T * (Shape.Points[1][2] - Shape.Points[0][2])
-                };
-
-                return BoxDistanceSquared(Center, Point);
-            };
-
-            double Low = 0.0;
-            double High = 1.0;
-
-            for (int Step = 0; Step < 100; ++Step)
-            {
-                const double First = Low + (High - Low) / 3.0;
-                const double Second = High - (High - Low) / 3.0;
-
-                if (Distance(First) <= Distance(Second))
-                    High = Second;
-                else
-                    Low = First;
+                P0[Axis] = Shape.Points[0][Axis] - Center[Axis];
+                D[Axis] = Shape.Points[1][Axis] - Shape.Points[0][Axis];
             }
 
-            const double Nearest = fmin(Distance(0.5 * (Low + High)), fmin(Distance(0.0), Distance(1.0)));
+            const auto Distance = [&](double T)
+            {
+                double Sum = 0.0;
+
+                for (int Axis = 0; Axis < 3; ++Axis)
+                {
+                    const double Outside = fmax(0.0, fabs(P0[Axis] + T * D[Axis]) - 0.5);
+
+                    Sum += Outside * Outside;
+                }
+
+                return Sum;
+            };
+
+            double Breaks[8];
+            int NumBreaks = 0;
+
+            Breaks[NumBreaks++] = 0.0;
+            Breaks[NumBreaks++] = 1.0;
+
+            for (int Axis = 0; Axis < 3; ++Axis)
+            {
+                if (D[Axis] == 0.0)
+                    continue;
+
+                for (int Side = 0; Side < 2; ++Side)
+                {
+                    const double T = ((Side ? 0.5 : -0.5) - P0[Axis]) / D[Axis];
+
+                    if (T > 0.0 && T < 1.0)
+                        Breaks[NumBreaks++] = T;
+                }
+            }
+
+            for (int I = 1; I < NumBreaks; ++I)
+            {
+                const double Value = Breaks[I];
+                int J = I - 1;
+
+                while (J >= 0 && Breaks[J] > Value)
+                {
+                    Breaks[J + 1] = Breaks[J];
+                    --J;
+                }
+
+                Breaks[J + 1] = Value;
+            }
+
+            double Nearest = Distance(Breaks[0]);
+
+            for (int I = 1; I < NumBreaks; ++I)
+            {
+                Nearest = fmin(Nearest, Distance(Breaks[I]));
+
+                const double Middle = 0.5 * (Breaks[I - 1] + Breaks[I]);
+
+                double Numerator = 0.0;
+                double Denominator = 0.0;
+
+                for (int Axis = 0; Axis < 3; ++Axis)
+                {
+                    const double Value = P0[Axis] + Middle * D[Axis];
+
+                    if (Value > 0.5 || Value < -0.5)
+                    {
+                        Numerator += ((Value > 0.5 ? 0.5 : -0.5) - P0[Axis]) * D[Axis];
+                        Denominator += D[Axis] * D[Axis];
+                    }
+                }
+
+                if (Denominator > 0.0)
+                    Nearest = fmin(Nearest, Distance(fmin(fmax(Numerator / Denominator, Breaks[I - 1]), Breaks[I])));
+            }
 
             return Nearest <= Shape.Radius * Shape.Radius;
         }
@@ -751,14 +769,18 @@ namespace
         // ceil(Min) - 1 <= I <= floor(Max). A heightfield also reaches its
         // skin, and its edge test EdgeSlack outside the triangle, which in
         // barycentric coordinates is within twice EdgeSlack of its extent
-        // past its bounds.
+        // past its bounds. Its query vertices, triangles of one point, touch
+        // only the voxel that holds them.
         const bool bSurface = (Instance.Flags & VOXEL_GPU_HEIGHTFIELD) != 0;
+
+        const bool bPoint = Min[0] == Max[0] && Min[1] == Max[1] && Min[2] == Max[2];
 
         bool bEmpty = false;
 
         for (int Axis = 0; Axis < 3; ++Axis)
         {
-            const double Reach = bSurface ? Instance.Skin + 2.0 * EdgeSlack * (Max[Axis] - Min[Axis]) : 0.0;
+            const double Spread = Instance.Skin + 2.0 * EdgeSlack * (Max[Axis] - Min[Axis]);
+            const double Reach = bSurface && !bPoint ? Spread : 0.0;
 
             Begin[Axis] = ClampIndex(ceil(Min[Axis] - Reach) - 1.0, Lower[Axis], Upper[Axis]);
             End[Axis] = ClampIndex(floor(Max[Axis] + Reach) + 1.0, Lower[Axis], Upper[Axis]);
@@ -900,7 +922,7 @@ namespace
 
     // The voxels of one column whose box the triangle's plane may cross,
     // from double-precision vertices, with one voxel to spare on each side.
-    __device__ void GetExactRange(
+    __device__ __noinline__ void GetExactRange(
         const double (*V)[3],
         const int32_t* Cell,
         int D,
@@ -944,6 +966,9 @@ namespace
         Last = min(Last, ClampIndex(floor(B - 0.5) + 2.0, P.Begin[D], P.End[D]));
     }
 
+    // BoxTouchesTriangle, BoxTouchesSurface and GetExactRange are kept out
+    // of line: they run for a few voxels only, and inlined they take this
+    // kernel from 128 to 150 registers and its raster time up by a third.
     __global__ void RasterizeColumns(
         const FPrepared* Prepared,
         const float* Axes,
@@ -1044,27 +1069,34 @@ namespace
                 continue;
             }
 
-            // The triangle's axes, and the projections of the column's center
-            // on them without D.
-            float Axis[NumAxes][5];
-
-            for (int Value = 0; Value < AxisValues; ++Value)
-                Axis[Value / 5][Value % 5] = Axes[uint64_t(Value) * NumTriangles + Low];
-
+            // Per axis of the triangle, the projection of the column's
+            // center without D, the axis's D component and the triangle's
+            // extent along it. Only these leave the axes, read with the
+            // runtime U, W and D as offsets, so the arrays stay in registers
+            // as long as the loops over them are unrolled.
             const float CU = float(Cell[U] - P.Begin[U]) + 0.5f;
             const float CW = float(Cell[W] - P.Begin[W]) + 0.5f;
 
             float Base[NumAxes];
+            float Slope[NumAxes];
+            float Lower[NumAxes];
+            float Upper[NumAxes];
 
+            #pragma unroll
             for (int Index = 0; Index < NumAxes; ++Index)
-                Base[Index] = Axis[Index][U] * CU + Axis[Index][W] * CW;
+            {
+                const float* Values = Axes + uint64_t(5 * Index) * NumTriangles + Low;
+
+                Base[Index] = Values[U * NumTriangles] * CU + Values[W * NumTriangles] * CW;
+                Slope[Index] = Values[D * NumTriangles];
+                Lower[Index] = Values[3 * NumTriangles];
+                Upper[Index] = Values[4 * NumTriangles];
+            }
 
             // Along D, the plane axis keeps one to three voxels.
             {
-                const float* Plane = Axis[3];
-
-                double A = (double(Plane[3]) - P.Error - Base[3]) / Plane[D];
-                double B = (double(Plane[4]) + P.Error - Base[3]) / Plane[D];
+                double A = (double(Lower[3]) - P.Error - Base[3]) / Slope[3];
+                double B = (double(Upper[3]) + P.Error - Base[3]) / Slope[3];
 
                 if (A > B)
                 {
@@ -1085,13 +1117,14 @@ namespace
                 bool bOutside = false;
                 bool bInside = true;
 
-                for (int Index = 0; Index < NumAxes && !bOutside; ++Index)
+                #pragma unroll
+                for (int Index = 0; Index < NumAxes; ++Index)
                 {
-                    const float Projection = Base[Index] + Axis[Index][D] * CD;
+                    const float Projection = Base[Index] + Slope[Index] * CD;
 
-                    const float Distance = fmaxf(Axis[Index][3] - Projection, Projection - Axis[Index][4]);
+                    const float Distance = fmaxf(Lower[Index] - Projection, Projection - Upper[Index]);
 
-                    bOutside = Distance > P.Error;
+                    bOutside = bOutside || Distance > P.Error;
                     bInside = bInside && Distance < -P.Error;
                 }
 
@@ -1196,7 +1229,7 @@ namespace
         uint32_t InstancedLabels,
         uint64_t* Bitmap,
         uint64_t* Counts,
-        unsigned long long* NumPairs
+        uint64_t* PairCounts
     )
     {
         const uint32_t Lane = threadIdx.x % 32;
@@ -1219,9 +1252,7 @@ namespace
             {
                 Bitmap[Word] = uint64_t(HighBits) << 32 | LowBits;
                 Counts[Word] = __popc(LowBits) + __popc(HighBits);
-
-                if (Instanced > 0)
-                    atomicAdd(NumPairs, (unsigned long long)Instanced);
+                PairCounts[Word] = Instanced;
             }
         }
     }
@@ -1234,9 +1265,9 @@ namespace
         uint64_t FirstIndex,
         uint32_t InstancedLabels,
         const uint64_t* Offsets,
+        const uint64_t* PairOffsets,
         uint8_t* Packed,
-        FVoxelGpuPair* Pairs,
-        unsigned long long* NextPair
+        FVoxelGpuPair* Pairs
     )
     {
         const uint32_t Lane = threadIdx.x % 32;
@@ -1253,12 +1284,23 @@ namespace
             const uint32_t LowBits = __ballot_sync(0xFFFFFFFFu, GetLabel(Low) != 0);
             const uint32_t HighBits = __ballot_sync(0xFFFFFFFFu, GetLabel(High) != 0);
 
+            const uint32_t LowPairs = __ballot_sync(0xFFFFFFFFu, IsInstanced(Low, InstancedLabels));
+            const uint32_t HighPairs = __ballot_sync(0xFFFFFFFFu, IsInstanced(High, InstancedLabels));
+
             const uint64_t Offset = Offsets[Word];
+            const uint64_t PairOffset = PairOffsets[Word];
 
             const uint32_t HalfKeys[2] = {Low, High};
             const uint64_t Slots[2] = {
                 Offset + __popc(LowBits & Before),
                 Offset + __popc(LowBits) + __popc(HighBits & Before)
+            };
+
+            // The pairs in voxel order, so the same grid gives the same
+            // payload.
+            const uint64_t PairSlots[2] = {
+                PairOffset + __popc(LowPairs & Before),
+                PairOffset + __popc(LowPairs) + __popc(HighPairs & Before)
             };
 
             for (int Half = 0; Half < 2; ++Half)
@@ -1273,7 +1315,7 @@ namespace
                 if (!IsInstanced(Key, InstancedLabels))
                     continue;
 
-                const unsigned long long Slot = atomicAdd(NextPair, 1ull);
+                const uint64_t Slot = PairSlots[Half];
 
                 Pairs[Slot].Index = FirstIndex + 64 * Word + 32 * Half + Lane - Shift;
                 Pairs[Slot].Instance = 0xFFFF - (Key & 0xFFFF);
@@ -1281,56 +1323,6 @@ namespace
         }
     }
 
-    // Writes the labels of words FirstWord to LastWord of a packed slab,
-    // starting from packed label Next. A line inside the slab is built in a
-    // small buffer and streamed to memory, so the host writes the slab at
-    // its memory bandwidth; the first and last lines may reach past the
-    // slab and are written byte by byte.
-    void ExpandWords(
-        uint8_t* Labels,
-        uint64_t NumVoxels,
-        uint64_t Shift,
-        const uint64_t* Bitmap,
-        const uint8_t* Packed,
-        uint64_t FirstWord,
-        uint64_t LastWord,
-        uint64_t Next
-    )
-    {
-        alignas(64) uint8_t Buffer[64];
-
-        for (uint64_t Word = FirstWord; Word < LastWord; ++Word)
-        {
-            std::memset(Buffer, 0, sizeof(Buffer));
-
-            for (uint64_t Bits = Bitmap[Word]; Bits != 0; Bits &= Bits - 1)
-                Buffer[__builtin_ctzll(Bits)] = Packed[Next++];
-
-            if (64 * Word < Shift || 64 * Word + 64 > Shift + NumVoxels)
-            {
-                for (uint64_t Byte = 0; Byte < 64; ++Byte)
-                {
-                    const uint64_t Voxel = 64 * Word + Byte - Shift;
-
-                    if (64 * Word + Byte >= Shift && Voxel < NumVoxels)
-                        Labels[Voxel] = Buffer[Byte];
-                }
-
-                continue;
-            }
-
-            uint8_t* Line = Labels + (64 * Word - Shift);
-
-            for (int Part = 0; Part < 4; ++Part)
-            {
-                const __m128i Value = _mm_load_si128(reinterpret_cast<const __m128i*>(Buffer + 16 * Part));
-
-                _mm_stream_si128(reinterpret_cast<__m128i*>(Line + 16 * Part), Value);
-            }
-        }
-
-        _mm_sfence();
-    }
 }
 
 struct FVoxelGpuContext
@@ -1354,17 +1346,11 @@ struct FVoxelGpuContext
     FDeviceArray<uint64_t> Bitmap;
     FDeviceArray<uint64_t> Counts;
     FDeviceArray<uint64_t> WordOffsets;
+    FDeviceArray<uint64_t> PairCounts;
+    FDeviceArray<uint64_t> PairOffsets;
     FDeviceArray<uint8_t> Packed;
     FDeviceArray<FVoxelGpuPair> Pairs;
     FDeviceArray<unsigned long long> Counters;
-
-    // The packed slab on the host: the caller's label buffer is never
-    // registered with CUDA, since it may be freed and reallocated at the
-    // same address while still registered, which sends copies to its old
-    // pages.
-    FHostArray<uint64_t> HostBitmap;
-    FHostArray<uint8_t> HostPacked;
-    FHostArray<uint64_t> HostStarts;
 
     std::vector<FVoxelGpuPair> HostPairs;
 
@@ -1415,11 +1401,10 @@ struct FVoxelGpuContext
         Bitmap.Free();
         Counts.Free();
         WordOffsets.Free();
+        PairCounts.Free();
+        PairOffsets.Free();
         Packed.Free();
         Pairs.Free();
-        HostBitmap.Free();
-        HostPacked.Free();
-        HostStarts.Free();
     }
 
     void Release()
@@ -1492,7 +1477,7 @@ VOXEL_GPU_EXPORT int32_t VoxelGpuCreate(int32_t Device, FVoxelGpuContext** OutCo
         Status = cudaEventRecord(Context->Events[0]);
 
     if (Status == cudaSuccess)
-        Status = Context->Counters.Reserve(3);
+        Status = Context->Counters.Reserve(1);
 
     if (Status != cudaSuccess)
     {
@@ -1622,61 +1607,6 @@ VOXEL_GPU_EXPORT void VoxelGpuReleaseMesh(FVoxelGpuContext* Context, uint64_t Ke
     cudaGetLastError();
 }
 
-// Bitmap words per chunk of the host expansion: 4 MB of labels.
-constexpr uint64_t ChunkWords = uint64_t(1) << 16;
-
-// A few threads reach the host's memory bandwidth.
-constexpr uint64_t MaxExpandThreads = 8;
-
-// Writes a packed slab into Labels. Starts holds the first packed label of
-// each chunk of ChunkWords words.
-static void ExpandSlab(
-    uint8_t* Labels,
-    uint64_t NumVoxels,
-    uint64_t Shift,
-    uint64_t NumWords,
-    const uint64_t* Bitmap,
-    const uint8_t* Packed,
-    const uint64_t* Starts
-)
-{
-    const uint64_t NumChunks = (NumWords + ChunkWords - 1) / ChunkWords;
-
-    std::atomic<uint64_t> NextChunk(0);
-
-    const auto Work = [&]()
-    {
-        for (uint64_t Chunk = NextChunk++; Chunk < NumChunks; Chunk = NextChunk++)
-        {
-            const uint64_t FirstWord = Chunk * ChunkWords;
-            const uint64_t LastWord = std::min(NumWords, FirstWord + ChunkWords);
-
-            ExpandWords(Labels, NumVoxels, Shift, Bitmap, Packed, FirstWord, LastWord, Starts[Chunk]);
-        }
-    };
-
-    const uint64_t Cores = std::max(1u, std::thread::hardware_concurrency());
-
-    const uint64_t NumThreads = std::min({NumChunks, MaxExpandThreads, std::max<uint64_t>(1, Cores / 4)});
-
-    std::vector<std::thread> Helpers;
-
-    // Without helpers this thread does all the work.
-    try
-    {
-        for (uint64_t Index = 1; Index < NumThreads; ++Index)
-            Helpers.emplace_back(Work);
-    }
-    catch (const std::system_error&)
-    {
-    }
-
-    Work();
-
-    for (std::thread& Helper : Helpers)
-        Helper.join();
-}
-
 // The inverse of a row-major 3 x 4 affine map, if it has one.
 static bool Invert(const double* M, double* Out)
 {
@@ -1713,6 +1643,35 @@ static bool Invert(const double* M, double* Out)
     return true;
 }
 
+// The exclusive prefix sum of NumWords counts into Offsets, and their total.
+static int32_t ScanWords(
+    FVoxelGpuContext* Context,
+    const uint64_t* Counts,
+    uint64_t* Offsets,
+    uint64_t NumWords,
+    uint64_t& OutTotal
+)
+{
+    size_t ScanBytes = 0;
+
+    VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, ScanBytes, Counts, Offsets, NumWords));
+
+    VOXEL_GPU_CHECK(Context->ScanTemp.Reserve(std::max<size_t>(ScanBytes, 1)));
+
+    ScanBytes = Context->ScanTemp.Capacity;
+
+    VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(Context->ScanTemp.Data, ScanBytes, Counts, Offsets, NumWords));
+
+    uint64_t Last[2] = {0, 0};
+
+    VOXEL_GPU_CHECK(cudaMemcpy(&Last[0], Offsets + NumWords - 1, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    VOXEL_GPU_CHECK(cudaMemcpy(&Last[1], Counts + NumWords - 1, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+
+    OutTotal = Last[0] + Last[1];
+
+    return 0;
+}
+
 // One attempt at labeling the grid, with slabs sized to MemoryShare of the
 // GPU's memory unless buffers from earlier frames already set their size.
 static int32_t RunOnce(
@@ -1724,7 +1683,9 @@ static int32_t RunOnce(
     uint32_t NumShapes,
     const FVoxelGpuAxis* Axes,
     uint32_t NumAxes,
+    uint64_t* Bitmap,
     uint8_t* Labels,
+    uint64_t* NumOccupied,
     FVoxelGpuStats* Stats,
     double MemoryShare
 )
@@ -1732,6 +1693,7 @@ static int32_t RunOnce(
     VOXEL_GPU_CHECK(cudaSetDevice(Context->Device));
 
     *Stats = FVoxelGpuStats{};
+    *NumOccupied = 0;
 
     Context->HostPairs.clear();
 
@@ -1891,8 +1853,8 @@ static int32_t RunOnce(
 
     VOXEL_GPU_CHECK(Context->Shapes.Reserve(std::max<uint32_t>(NumShapes, 1)));
 
-    // Slabs along X, at up to five bytes per voxel: four for the keys, the
-    // rest for the bitmap, its counts and offsets, and the packed labels.
+    // Slabs along X, at up to six bytes per voxel: four for the keys, the
+    // rest for the bitmap, its two counts and offsets, and the packed labels.
     // Buffers kept from earlier frames set the slab size, so a GPU whose free
     // memory changes from frame to frame, as one that also renders, is not
     // asked for new buffers every frame. Otherwise MemoryShare of the free
@@ -1913,7 +1875,7 @@ static int32_t RunOnce(
 
         VOXEL_GPU_CHECK(cudaMemGetInfo(&FreeBytes, &TotalBytes));
 
-        Planes = std::max<int64_t>(1, std::min<int64_t>(SizeX, int64_t(FreeBytes * MemoryShare / 5) / PlaneVoxels));
+        Planes = std::max<int64_t>(1, std::min<int64_t>(SizeX, int64_t(FreeBytes * MemoryShare / 6) / PlaneVoxels));
     }
 
     // VOXEL_GPU_SLAB_PLANES caps the slab size, to test the slabs on small
@@ -1933,8 +1895,8 @@ static int32_t RunOnce(
     VOXEL_GPU_CHECK(Context->Bitmap.Reserve(MaxWords));
     VOXEL_GPU_CHECK(Context->Counts.Reserve(MaxWords));
     VOXEL_GPU_CHECK(Context->WordOffsets.Reserve(MaxWords));
-    VOXEL_GPU_CHECK(Context->HostBitmap.Reserve(MaxWords));
-    VOXEL_GPU_CHECK(Context->HostStarts.Reserve(MaxWords / ChunkWords + 1));
+    VOXEL_GPU_CHECK(Context->PairCounts.Reserve(MaxWords));
+    VOXEL_GPU_CHECK(Context->PairOffsets.Reserve(MaxWords));
 
     Context->Lap();
 
@@ -1950,7 +1912,7 @@ static int32_t RunOnce(
 
         VOXEL_GPU_CHECK(cudaMemset(Context->Keys.Data, 0, size_t(Voxels) * sizeof(uint32_t)));
 
-        VOXEL_GPU_CHECK(cudaMemset(Context->Counters.Data + 2, 0, sizeof(unsigned long long)));
+        VOXEL_GPU_CHECK(cudaMemset(Context->Counters.Data, 0, sizeof(unsigned long long)));
 
         Stats->PrepareMs += Context->Lap();
 
@@ -2019,7 +1981,7 @@ static int32_t RunOnce(
                     SizeY,
                     SizeZ,
                     Context->Keys.Data,
-                    Context->Counters.Data + 2
+                    Context->Counters.Data
                 );
 
                 VOXEL_GPU_CHECK(cudaGetLastError());
@@ -2029,7 +1991,12 @@ static int32_t RunOnce(
 
             unsigned long long ExactTests = 0;
 
-            VOXEL_GPU_CHECK(cudaMemcpy(&ExactTests, Context->Counters.Data + 2, sizeof(ExactTests), cudaMemcpyDeviceToHost));
+            VOXEL_GPU_CHECK(cudaMemcpy(
+                &ExactTests,
+                Context->Counters.Data,
+                sizeof(ExactTests),
+                cudaMemcpyDeviceToHost
+            ));
 
             Stats->ExactTests += ExactTests;
         }
@@ -2098,14 +2065,12 @@ static int32_t RunOnce(
         Stats->ShapesMs += Context->Lap();
 
         // The occupied voxels' bitmap and labels, then the voxels with an
-        // instance.
-        uint8_t* SlabLabels = Labels + int64_t(SlabBegin) * PlaneVoxels;
-
-        const uint64_t Shift = uint64_t(reinterpret_cast<uintptr_t>(SlabLabels) % 64);
+        // instance. The slab's bitmap starts Shift bits into the grid's word
+        // FirstWord, which the slab before ends in.
+        const uint64_t SlabFirst = uint64_t(SlabBegin) * uint64_t(PlaneVoxels);
+        const uint64_t FirstWord = SlabFirst / 64;
+        const uint64_t Shift = SlabFirst % 64;
         const uint64_t NumWords = (Shift + uint64_t(Voxels) + 63) / 64;
-        const uint64_t NumChunks = (NumWords + ChunkWords - 1) / ChunkWords;
-
-        VOXEL_GPU_CHECK(cudaMemset(Context->Counters.Data, 0, 2 * sizeof(unsigned long long)));
 
         PackBitmap<<<GetBlocks(32 * NumWords), ThreadsPerBlock>>>(
             Context->Keys.Data,
@@ -2115,69 +2080,34 @@ static int32_t RunOnce(
             Grid->InstancedLabels,
             Context->Bitmap.Data,
             Context->Counts.Data,
-            Context->Counters.Data
+            Context->PairCounts.Data
         );
 
         VOXEL_GPU_CHECK(cudaGetLastError());
 
-        size_t ScanBytes = 0;
+        uint64_t SlabOccupied = 0;
+        uint64_t NumPairs = 0;
 
-        VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(
-            nullptr,
-            ScanBytes,
-            Context->Counts.Data,
-            Context->WordOffsets.Data,
-            NumWords
-        ));
+        if (ScanWords(Context, Context->Counts.Data, Context->WordOffsets.Data, NumWords, SlabOccupied) != 0)
+            return -1;
 
-        VOXEL_GPU_CHECK(Context->ScanTemp.Reserve(std::max<size_t>(ScanBytes, 1)));
+        if (ScanWords(Context, Context->PairCounts.Data, Context->PairOffsets.Data, NumWords, NumPairs) != 0)
+            return -1;
 
-        ScanBytes = Context->ScanTemp.Capacity;
-
-        VOXEL_GPU_CHECK(cub::DeviceScan::ExclusiveSum(
-            Context->ScanTemp.Data,
-            ScanBytes,
-            Context->Counts.Data,
-            Context->WordOffsets.Data,
-            NumWords
-        ));
-
-        uint64_t Last[2] = {0, 0};
-
-        VOXEL_GPU_CHECK(cudaMemcpy(
-            &Last[0],
-            Context->WordOffsets.Data + NumWords - 1,
-            sizeof(uint64_t),
-            cudaMemcpyDeviceToHost
-        ));
-
-        VOXEL_GPU_CHECK(cudaMemcpy(
-            &Last[1],
-            Context->Counts.Data + NumWords - 1,
-            sizeof(uint64_t),
-            cudaMemcpyDeviceToHost
-        ));
-
-        const uint64_t NumOccupied = Last[0] + Last[1];
-
-        unsigned long long NumPairs = 0;
-
-        VOXEL_GPU_CHECK(cudaMemcpy(&NumPairs, Context->Counters.Data, sizeof(NumPairs), cudaMemcpyDeviceToHost));
-
-        VOXEL_GPU_CHECK(Context->Packed.Reserve(std::max<uint64_t>(NumOccupied, 1)));
-        VOXEL_GPU_CHECK(Context->Pairs.Reserve(std::max<unsigned long long>(NumPairs, 1)));
+        VOXEL_GPU_CHECK(Context->Packed.Reserve(std::max<uint64_t>(SlabOccupied, 1)));
+        VOXEL_GPU_CHECK(Context->Pairs.Reserve(std::max<uint64_t>(NumPairs, 1)));
 
         PackLabels<<<GetBlocks(32 * NumWords), ThreadsPerBlock>>>(
             Context->Keys.Data,
             uint64_t(Voxels),
             Shift,
             NumWords,
-            uint64_t(SlabBegin) * uint64_t(PlaneVoxels),
+            SlabFirst,
             Grid->InstancedLabels,
             Context->WordOffsets.Data,
+            Context->PairOffsets.Data,
             Context->Packed.Data,
-            Context->Pairs.Data,
-            Context->Counters.Data + 1
+            Context->Pairs.Data
         );
 
         VOXEL_GPU_CHECK(cudaGetLastError());
@@ -2186,42 +2116,29 @@ static int32_t RunOnce(
 
         const auto ReadStart = std::chrono::steady_clock::now();
 
-        VOXEL_GPU_CHECK(Context->HostPacked.Reserve(std::max<uint64_t>(NumOccupied, 1)));
+        // Straight into the caller's memory, which is not registered with
+        // CUDA: it may be freed and reallocated at the same address while
+        // still registered, which sends copies to its old pages.
+        const uint64_t Previous = Shift > 0 ? Bitmap[FirstWord] : 0;
 
         VOXEL_GPU_CHECK(cudaMemcpy(
-            Context->HostBitmap.Data,
+            Bitmap + FirstWord,
             Context->Bitmap.Data,
             NumWords * sizeof(uint64_t),
             cudaMemcpyDeviceToHost
         ));
 
+        if (Shift > 0)
+            Bitmap[FirstWord] |= Previous;
+
         VOXEL_GPU_CHECK(cudaMemcpy(
-            Context->HostPacked.Data,
+            Labels + *NumOccupied,
             Context->Packed.Data,
-            NumOccupied,
+            SlabOccupied,
             cudaMemcpyDeviceToHost
         ));
 
-        // The offset of every chunk's first word.
-        VOXEL_GPU_CHECK(cudaMemcpy2D(
-            Context->HostStarts.Data,
-            sizeof(uint64_t),
-            Context->WordOffsets.Data,
-            ChunkWords * sizeof(uint64_t),
-            sizeof(uint64_t),
-            NumChunks,
-            cudaMemcpyDeviceToHost
-        ));
-
-        ExpandSlab(
-            SlabLabels,
-            uint64_t(Voxels),
-            Shift,
-            NumWords,
-            Context->HostBitmap.Data,
-            Context->HostPacked.Data,
-            Context->HostStarts.Data
-        );
+        *NumOccupied += SlabOccupied;
 
         if (NumPairs > 0)
         {
@@ -2256,7 +2173,9 @@ VOXEL_GPU_EXPORT int32_t VoxelGpuRun(
     uint32_t NumShapes,
     const FVoxelGpuAxis* Axes,
     uint32_t NumAxes,
+    uint64_t* Bitmap,
     uint8_t* Labels,
+    uint64_t* NumOccupied,
     FVoxelGpuStats* Stats
 )
 {
@@ -2265,7 +2184,26 @@ VOXEL_GPU_EXPORT int32_t VoxelGpuRun(
     // Errors left by earlier calls must not fail this run.
     cudaGetLastError();
 
-    int32_t Status = RunOnce(Context, Grid, Instances, NumInstances, Shapes, NumShapes, Axes, NumAxes, Labels, Stats, 0.5);
+    const auto Run = [&](double MemoryShare)
+    {
+        return RunOnce(
+            Context,
+            Grid,
+            Instances,
+            NumInstances,
+            Shapes,
+            NumShapes,
+            Axes,
+            NumAxes,
+            Bitmap,
+            Labels,
+            NumOccupied,
+            Stats,
+            MemoryShare
+        );
+    };
+
+    int32_t Status = Run(0.5);
 
     // A failure, most likely memory on a GPU that also renders, gets one
     // more try with the frame's buffers released and smaller slabs.
@@ -2277,7 +2215,7 @@ VOXEL_GPU_EXPORT int32_t VoxelGpuRun(
 
         cudaGetLastError();
 
-        Status = RunOnce(Context, Grid, Instances, NumInstances, Shapes, NumShapes, Axes, NumAxes, Labels, Stats, 0.2);
+        Status = Run(0.2);
 
         if (Status != 0)
             Context->Error = FirstError + "; then " + Context->Error;
